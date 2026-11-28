@@ -35,8 +35,11 @@ class Settings(BaseSettings):
     DOCS_BASE_DIR: str = str(Path(__file__).resolve().parent.parent / "docs" / "official")
 
     # ---- 日志 ----
-    LOG_LEVEL: str = "INFO"                  # DEBUG / INFO / WARNING / ERROR
-    LOG_FORMAT: str = "console"              # console = 人类可读 / json = 结构化（生产）
+    LOG_LEVEL: str = "INFO"  # DEBUG / INFO / WARNING / ERROR
+    LOG_FORMAT: str = "console"  # console = 人类可读 / json = 结构化（生产）
+    LOG_DIR: str = str(Path(__file__).resolve().parent.parent / "logs")
+    LOG_FILE_JSONL: str = "docmind.jsonl"  # 落盘文件（始终 JSON 行，采集系统直接可解析）
+    LOG_ROTATION_BACKUP_COUNT: int = 14  # 按天轮转保留份数
 
     # ---- 检索参数 ----
     SEARCH_TOP_K: int = 3

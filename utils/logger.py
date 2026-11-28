@@ -12,6 +12,8 @@ import json
 import logging
 import sys
 from datetime import datetime, timezone
+from logging.handlers import TimedRotatingFileHandler
+from pathlib import Path
 
 from config.settings import settings
 
@@ -62,8 +64,16 @@ def setup_logging() -> None:
             datefmt="%H:%M:%S",
         ))
 
-    root.handlers = [handler]                 # 清掉默认 handler，避免双份输出
-    root.setLevel(level)
+        # 落盘：jsonl 文件（始终 JSON 行——采集系统直接可解析，与控制台格式解耦），按天轮转
+        Path(settings.LOG_DIR).mkdir(parents=True, exist_ok=True)
+        file_handler = TimedRotatingFileHandler(
+            Path(settings.LOG_DIR) / settings.LOG_FILE_JSONL,
+            when="midnight", backupCount=settings.LOG_ROTATION_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(JsonFormatter())
+        root.handlers = [handler, file_handler]  # 清掉默认 handler，避免双份输出
+        root.setLevel(level)
 
     # 三方库降噪：INFO 太吵，压到 WARNING
     for noisy in ("httpx", "httpcore", "openai", "dashscope", "urllib3", "psycopg"):
