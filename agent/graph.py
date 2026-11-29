@@ -10,6 +10,14 @@
 
 messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel 抽象
 （本模块的 _QwenChatModel 封装直调 dashscope），直调 SDK 的 token 不进图的事件流。
+
+批次一（并发防护）：
+- 模型调用带超时与有限重试：非流式 _generate 以「调用 + 状态码校验」为重试单元
+  （dashscope 对限流/5xx 返回非 200 响应对象而非异常，只圈调用会漏掉最该重试的场景）；
+  流式 _stream 不重试——断流重发会让 SSE 客户端收到重复 token
+- 超时经 dashscope 的 request_timeout 按次覆盖（已核 SDK 源码：
+  legacy_1x/client/base_api.py kwargs.pop("request_timeout")；
+  流式语义 = chunk 间空闲超时，非流式 = 整请求超时）
 """
 import re
 from typing import TypedDict
@@ -23,6 +31,7 @@ from langgraph.graph import StateGraph, START, END
 from agent.prompts.qa_prompt import QA_SYSTEM_PROMPT, QA_USER_PROMPT
 from config.settings import settings
 from utils.logger import get_logger
+from utils.resilience import call_with_retry
 
 logger = get_logger("agent.graph")
 
@@ -79,7 +88,13 @@ class _QwenChatModel(BaseChatModel):
     callback 链——把项目既有的直调 dashscope 封装进这个抽象，
     同一张图就能同时服务 JSON 与流式两种形态（编排单源）。
     不引第三方集成包：依赖面最小，dashscope 调用形态与 93 例基线完全同源。
+
+    可靠性：非流式 _generate 做有限重试（瞬时故障指数退避）；
+    流式 _stream 不重试。注意重试只放在 _generate 方法内是刻意的：
+    SSE 形态下 BaseChatModel.invoke 会经 _should_stream 路由到 _stream，
+    天然绕开重试——JSON 形态才走 _generate，两种形态的重试语义就此分流。
     """
+
     model_name: str = "qwen-max"
     api_key: str = ""
 
@@ -92,19 +107,30 @@ class _QwenChatModel(BaseChatModel):
         return "\n\n".join(str(m.content) for m in messages)
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        """阻塞生成：调用 + 状态码校验一起作为重试单元（瞬时故障有限重试）。"""
         import dashscope
         prompt = self._convert(messages)
-        resp = dashscope.Generation.call(
-            model=self.model_name,
-            prompt=prompt,
-            api_key=self.api_key,
+
+        def _call() -> str:
+            resp = dashscope.Generation.call(
+                model=self.model_name,
+                prompt=prompt,
+                api_key=self.api_key,
+                request_timeout=settings.LLM_TIMEOUT_SECONDS,
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"API {resp.code}: {resp.message}")
+            return (resp.output.text or "").strip()
+
+        text = call_with_retry(
+            _call,
+            on_retry=lambda attempt, exc: logger.warning(
+                "LLM 瞬时失败，第 %s 次重试: %s", attempt, exc),
         )
-        if resp.status_code != 200:
-            raise RuntimeError(f"API {resp.code}: {resp.message}")
-        text = (resp.output.text or "").strip()
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
 
     def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        """流式生成：逐段产出，不重试（断流重发 = 客户端收到重复 token）。"""
         import dashscope
         prompt = self._convert(messages)
         responses = dashscope.Generation.call(
@@ -113,6 +139,7 @@ class _QwenChatModel(BaseChatModel):
             api_key=self.api_key,
             stream=True,
             incremental_output=True,
+            request_timeout=settings.LLM_TIMEOUT_SECONDS,
         )
         for resp in responses:
             if resp.status_code != 200:

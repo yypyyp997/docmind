@@ -5,7 +5,13 @@
 - LOG_LEVEL/LOG_FORMAT 环境变量可控（LOG_FORMAT=json 生产结构化）
 - 请求日志中间件：方法/路径/状态码/耗时一次成型（/health 降噪跳过）
 - 认证失败与降级事件进日志（security 事件可审计）
+
+批次一（并发防护）：
+- make_rate_limiter 限流依赖工厂，挂 /api/ask 与 /api/search：
+  认证态按 API-Key 哈希计数、匿名/开发态按来源 IP 计数；超限 429 + Retry-After；
+  Redis 不可用放行（降级方向：故障不拦客）
 """
+import hashlib
 import json
 import logging
 import time
@@ -55,6 +61,49 @@ def verify_api_key(x_api_key: str = Header(default="")) -> None:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="无效的 API Key",
         )
+
+
+def make_rate_limiter(scope: str):
+    """限流依赖工厂。
+
+    用法：dependencies=[Depends(make_rate_limiter("ask"))]——每个路由一个
+    独立作用域（ask 与 search 的配额互不挤占）。
+    - 身份维度：认证态按 API-Key 的 SHA-256 前 16 位十六进制计数（不落原始密钥）；
+      匿名/开发态按来源 IP 计数（取 X-Forwarded-For 首段——前提是部署在可信反代
+      之后、XFF 由反代覆写；直连部署时该头可被伪造，属已知局限）
+    - 配额：ask 区分认证态（RATE_LIMIT_ASK_AUTH）与匿名态（RATE_LIMIT_ASK_ANON），
+      search 统一用 RATE_LIMIT_SEARCH；窗口统一 RATE_LIMIT_WINDOW_SECONDS
+    - 超限 → 429 + Retry-After（秒）；Redis 不可用 → 放行（故障不拦客）
+    """
+    def _rate_limit(request: Request, x_api_key: str = Header(default="")) -> None:
+        authenticated = bool(API_KEY) and x_api_key == API_KEY
+        if scope == "ask":
+            limit = (settings.RATE_LIMIT_ASK_AUTH if authenticated
+                     else settings.RATE_LIMIT_ASK_ANON)
+        else:
+            limit = settings.RATE_LIMIT_SEARCH
+        if authenticated:
+            identity = "key:" + hashlib.sha256(x_api_key.encode()).hexdigest()[:16]
+        else:
+            forwarded = request.headers.get("x-forwarded-for", "")
+            ip = (forwarded.split(",")[0].strip() if forwarded
+                  else (request.client.host if request.client else "unknown"))
+            identity = "ip:" + ip
+        from storage.cache import check_rate_limit
+        allowed = check_rate_limit(
+            f"ratelimit:{scope}:{identity}",
+            limit=limit,
+            window=settings.RATE_LIMIT_WINDOW_SECONDS,
+        )
+        if not allowed:
+            logger.warning("限流触发", extra={
+                "event": "rate_limited", "scope": scope, "path": request.url.path})
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="请求过于频繁，请稍后再试",
+                headers={"Retry-After": str(settings.RATE_LIMIT_WINDOW_SECONDS)},
+            )
+    return _rate_limit
 
 
 @app.get("/health")
@@ -110,7 +159,7 @@ def _sse(event: dict) -> str:
     """SSE 帧编码：data: {json}\n\n（ensure_ascii=False 保中文直读；换行由 JSON 转义，帧结构安全）。"""
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
-@app.post("/api/search", dependencies=[Depends(verify_api_key)])
+@app.post("/api/search", dependencies=[Depends(make_rate_limiter("search")), Depends(verify_api_key)])
 def api_search(req: SearchRequest):
     """语义检索（rerank 可选开关）"""
     from retrieval.searcher import search, search_with_rerank
@@ -171,7 +220,7 @@ def api_delete_document(doc_name: str):
     deleted = delete_document(doc_name)
     return {"status": "deleted", "doc_name": doc_name, "chunks_removed": deleted}
 
-@app.post("/api/ask", dependencies=[Depends(verify_api_key)])
+@app.post("/api/ask", dependencies=[Depends(make_rate_limiter("ask")), Depends(verify_api_key)])
 def api_ask(req: AskRequest):
     """文档问答：完整 RAG 链路（检索 → 生成 → 引用溯源）。
 
