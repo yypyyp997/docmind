@@ -18,6 +18,13 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
 - 超时经 dashscope 的 request_timeout 按次覆盖（已核 SDK 源码：
   legacy_1x/client/base_api.py kwargs.pop("request_timeout")；
   流式语义 = chunk 间空闲超时，非流式 = 整请求超时）
+
+批次二（可观测性）：
+- usage 记账：dashscope 响应的 usage（input/output_tokens）归一化为 LangChain
+  标准 usage_metadata 挂在 AIMessage 上 → generate 节点回传进图状态 → api 层落
+  Redis 三维度。流式形态的 usage 随最后一个 chunk 到达（服务端契约：末帧带全量
+  计费），挂在该 chunk 上经 chunks 聚合后仍是全量；两种形态共用 generate 节点的
+  抽取代码（编排单源原则不破）
 """
 import re
 from typing import TypedDict
@@ -47,6 +54,7 @@ class QAState(TypedDict):
     answer: str                      # LLM 生成的答案原文
     sources: list[dict]              # 溯源结构（引用解析结果）
     llm_error: str                   # LLM 调用失败信息（空 = 成功）
+    usage: dict | None               # 本轮 token 用量（usage_metadata 归一化；空检索/异常 → None）
 
 def _retrieve(state: QAState) -> dict:
     """检索节点：两阶段检索（召回→精排），失败降级为纯向量。"""
@@ -81,6 +89,31 @@ def _format_history(history: list[dict]) -> str:
         lines.append(f"{i}. {role}: {(msg.get('content') or '').strip()[:500]}")
     return "\n".join(lines)
 
+def _usage_metadata(usage) -> dict | None:
+    """dashscope usage（GenerationUsage 或 dict）→ LangChain 标准 usage_metadata。
+
+    字段缺失/非法/全零 → None（无用量可记，不造数据）。
+    mock 场景的 usage 是 MagicMock，int() 会抛 TypeError → 同样归 None。
+    """
+    if not usage:
+        return None
+
+    def _get(obj, name):
+        return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+    try:
+        input_tokens = int(_get(usage, "input_tokens") or 0)
+        output_tokens = int(_get(usage, "output_tokens") or 0)
+    except (TypeError, ValueError):
+        return None
+    if input_tokens <= 0 and output_tokens <= 0:
+        return None
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+    }
+
 class _QwenChatModel(BaseChatModel):
     """qwen-max 的 LangChain ChatModel 封装：直调 dashscope（阻塞 + 流式）。
 
@@ -89,10 +122,13 @@ class _QwenChatModel(BaseChatModel):
     同一张图就能同时服务 JSON 与流式两种形态（编排单源）。
     不引第三方集成包：依赖面最小，dashscope 调用形态与 93 例基线完全同源。
 
-    可靠性：非流式 _generate 做有限重试（瞬时故障指数退避）；
+    可靠性（批次一）：非流式 _generate 做有限重试（瞬时故障指数退避）；
     流式 _stream 不重试。注意重试只放在 _generate 方法内是刻意的：
     SSE 形态下 BaseChatModel.invoke 会经 _should_stream 路由到 _stream，
     天然绕开重试——JSON 形态才走 _generate，两种形态的重试语义就此分流。
+
+    用量（批次二）：两种形态都把 dashscope usage 归一化后挂到消息的
+    usage_metadata 上（非流式挂 AIMessage，流式挂末帧 AIMessageChunk）。
     """
 
     model_name: str = "qwen-max"
@@ -111,7 +147,7 @@ class _QwenChatModel(BaseChatModel):
         import dashscope
         prompt = self._convert(messages)
 
-        def _call() -> str:
+        def _call() -> tuple[str, dict | None]:
             resp = dashscope.Generation.call(
                 model=self.model_name,
                 prompt=prompt,
@@ -120,17 +156,22 @@ class _QwenChatModel(BaseChatModel):
             )
             if resp.status_code != 200:
                 raise RuntimeError(f"API {resp.code}: {resp.message}")
-            return (resp.output.text or "").strip()
+            return (resp.output.text or "").strip(), _usage_metadata(resp.usage)
 
-        text = call_with_retry(
+        text, usage_md = call_with_retry(
             _call,
             on_retry=lambda attempt, exc: logger.warning(
                 "LLM 瞬时失败，第 %s 次重试: %s", attempt, exc),
         )
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
+        return ChatResult(generations=[ChatGeneration(
+            message=AIMessage(content=text, usage_metadata=usage_md))])
 
     def _stream(self, messages, stop=None, run_manager=None, **kwargs):
-        """流式生成：逐段产出，不重试（断流重发 = 客户端收到重复 token）。"""
+        """流式生成：逐段产出，不重试（断流重发 = 客户端收到重复 token）。
+
+        usage 在末帧（服务端契约）：哪个 chunk 带了非零 usage 就挂在哪个 chunk 上，
+        经 LangChain 的 chunk 聚合后全量不变。
+        """
         import dashscope
         prompt = self._convert(messages)
         responses = dashscope.Generation.call(
@@ -144,9 +185,11 @@ class _QwenChatModel(BaseChatModel):
         for resp in responses:
             if resp.status_code != 200:
                 raise RuntimeError(f"API {resp.code}: {resp.message}")
-            delta = resp.output.text
-            if delta:
-                yield ChatGenerationChunk(message=AIMessageChunk(content=delta))
+            delta = resp.output.text or ""
+            usage_md = _usage_metadata(resp.usage)
+            if delta or usage_md:
+                yield ChatGenerationChunk(message=AIMessageChunk(
+                    content=delta, usage_metadata=usage_md))
 
 def _make_llm() -> _QwenChatModel:
     """构造聊天模型实例（独立函数：测试替换点）。"""
@@ -166,6 +209,7 @@ def _generate(state: QAState, config: RunnableConfig) -> dict:
             "context_text": context_text,
             "answer": "知识库中没有相关内容。",
             "llm_error": "",
+            "usage": None,
         }
 
     llm = _make_llm()
@@ -179,13 +223,17 @@ def _generate(state: QAState, config: RunnableConfig) -> dict:
     ]
     try:
         resp = llm.invoke(messages, config=config)
+        usage_md = getattr(resp, "usage_metadata", None)
         answer = resp.content if isinstance(resp.content, str) else str(resp.content)
         if not answer.strip():
-            return {"context_text": context_text, "llm_error": "LLM 返回了空回答"}
+            # 空回答也是烧了 token 的——照记（降级但计费）
+            return {"context_text": context_text, "llm_error": "LLM 返回了空回答",
+                    "usage": usage_md}
         return {
             "context_text": context_text,
             "answer": answer.strip(),
             "llm_error": "",
+            "usage": usage_md,
         }
     except Exception as e:
         logger.warning("LLM 调用失败: %s", e)
@@ -245,6 +293,7 @@ def ask(question: str, doc_name: str = "", top_k: int | None = None,
         "answer": "",
         "sources": [],
         "llm_error": "",
+        "usage": None,
     })
     return result
 
@@ -259,9 +308,9 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
       session   首个事件，带回 session_id（客户端续会话用）
       retrieved 检索完成，带 contexts（客户端可先渲染引用来源）
       delta     增量答案文本（顺序拼接即全量）
-      done      生成结束：全量 answer + sources + session_id
+      done      生成结束：全量 answer + sources + session_id + usage（批次二增量字段）
       error     失败（之后不再有事件）
-    会话持久化由 api 层在 done 事件后完成（agent 层不碰存储）。
+    会话持久化与用量记账由 api 层在 done 事件后完成（agent 层不碰存储）。
     """
     top_k = top_k or settings.SEARCH_TOP_K
     history = history or []
@@ -280,6 +329,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
             "answer": "",
             "sources": [],
             "llm_error": "",
+            "usage": None,
         },
         stream_mode=["messages", "updates"],
     )
@@ -287,6 +337,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
     contexts: list[dict] = []
     chunks: list[str] = []
     sources: list[dict] = []
+    usage: dict | None = None
     try:
         for mode, payload in stream:
             if mode == "messages":
@@ -301,6 +352,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
                         contexts = update.get("contexts", [])
                         yield {"type": "retrieved", "contexts": contexts}
                     elif node_name == "generate":
+                        usage = update.get("usage") or usage
                         llm_error = update.get("llm_error", "")
                         if llm_error:
                             yield {"type": "error", "detail": llm_error}
@@ -319,4 +371,5 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
     answer = "".join(chunks).strip()
     logger.info("流式答案组装完成: 引用 %s 个来源", len(sources),
                 extra={"cited": [s["ref"] for s in sources]})
-    yield {"type": "done", "answer": answer, "sources": sources, "session_id": session_id}
+    yield {"type": "done", "answer": answer, "sources": sources,
+           "session_id": session_id, "usage": usage}

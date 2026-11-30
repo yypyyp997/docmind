@@ -1,0 +1,97 @@
+"""可观测性记账（批次二）：token 用量三维度 + 运行计数器，全部落 Redis。
+
+键设计：
+- 用量（前缀 usage:）：usage:session:{sid}:{req|in|out} / usage:key:{key_id}:{...} / usage:global:{...}
+  会话/密钥维度键空间无界 → 每次写入刷新 TTL（settings.USAGE_*_TTL_SECONDS），
+  活跃即续期、冷数据自然过期；全局维度单键 → 无 TTL（Redis 重启清零——
+  记账是可观测层不是财务账本，不承诺持久）
+- 计数（前缀 stats:）：请求 / 降级 / 检空 / 限流拒绝（无 TTL，重启清零）
+
+降级契约：Redis 不可用 → 写入静默跳过、读取返回零值——可观测层绝不影响业务。
+"""
+import redis
+
+from config.settings import settings
+from storage.cache import _get_client, incr_by
+
+# stats 计数键（写入方 = api 层，读取方 = get_stats；常量唯一来源在此）
+STATS_REQUESTS = "stats:requests"
+STATS_DEGRADED = "stats:degraded"
+STATS_EMPTY_RETRIEVAL = "stats:empty_retrieval"
+STATS_RATE_LIMITED = "stats:rate_limited"
+
+_STAT_NAMES = {
+    "requests": STATS_REQUESTS,
+    "degraded": STATS_DEGRADED,
+    "empty_retrieval": STATS_EMPTY_RETRIEVAL,
+    "rate_limited": STATS_RATE_LIMITED,
+}
+
+_ZERO_SNAPSHOT = {"requests": 0, "input_tokens": 0, "output_tokens": 0}
+
+
+def record_usage(*, session_id: str, key_id: str,
+                 input_tokens: int, output_tokens: int) -> bool:
+    """记录一次 LLM 调用的 token 用量（三维度同时记，写入即刷新 TTL）。
+
+    :param session_id: 本次问答的会话 ID
+    :param key_id: 调用方身份（"key:{哈希}" 或匿名 "anon"）
+    :return: 三个维度全部写成功 → True；Redis 降级/零用量 → False
+    """
+    in_tok = max(0, int(input_tokens))
+    out_tok = max(0, int(output_tokens))
+    if in_tok + out_tok <= 0:
+        return False
+
+    ok = True
+    session_base = f"usage:session:{session_id}"
+    key_base = f"usage:key:{key_id}"
+    for base, ttl in ((session_base, settings.USAGE_SESSION_TTL_SECONDS),
+                      (key_base, settings.USAGE_KEY_TTL_SECONDS)):
+        ok &= incr_by(f"{base}:req", 1, ttl=ttl) > 0
+        ok &= incr_by(f"{base}:in", in_tok, ttl=ttl) > 0
+        ok &= incr_by(f"{base}:out", out_tok, ttl=ttl) > 0
+    incr_by("usage:global:req", 1)               # 全局维度：单键，无 TTL
+    incr_by("usage:global:in", in_tok)
+    incr_by("usage:global:out", out_tok)
+    return ok
+
+
+def get_usage(*, session_id: str | None = None, key_id: str = "anon") -> dict:
+    """用量快照：session（给了 session_id 才返回）/ key / global 三维度。"""
+    return {
+        "session": _snapshot(f"usage:session:{session_id}") if session_id else None,
+        "key": _snapshot(f"usage:key:{key_id}"),
+        "global": _snapshot("usage:global"),
+    }
+
+
+def get_stats() -> dict:
+    """运行计数快照：与 api 层 incr_counter 的写入键一一对应。"""
+    return {name: _stat(key) for name, key in _STAT_NAMES.items()}
+
+
+def _snapshot(base: str) -> dict:
+    """读一个维度的 {requests, input_tokens, output_tokens}。键缺失 → 0。"""
+    client = _get_client()
+    if client is None:
+        return dict(_ZERO_SNAPSHOT)
+    try:
+        req, tin, tout = client.mget([f"{base}:req", f"{base}:in", f"{base}:out"])
+        return {
+            "requests": int(req or 0),
+            "input_tokens": int(tin or 0),
+            "output_tokens": int(tout or 0),
+        }
+    except (redis.RedisError, TypeError, ValueError):
+        return dict(_ZERO_SNAPSHOT)
+
+
+def _stat(key: str) -> int:
+    """读单个计数器（incr_counter 落的是字符串数字）。"""
+    from storage.cache import cache_get
+    raw = cache_get(key)
+    try:
+        return int(raw or 0)
+    except (TypeError, ValueError):
+        return 0

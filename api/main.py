@@ -10,18 +10,24 @@
 - make_rate_limiter 限流依赖工厂，挂 /api/ask 与 /api/search：
   认证态按 API-Key 哈希计数、匿名/开发态按来源 IP 计数；超限 429 + Retry-After；
   Redis 不可用放行（降级方向：故障不拦客）
+
+批次二（可观测性）：
+- request_id 全链路：透传/生成 X-Request-Id → contextvars → 日志自动携带 → 响应头返回
+- token 用量记账：dashscope usage → Redis 三维度（会话/密钥/全局），写入方 storage.usage
+- GET /api/usage（用量查询）、GET /api/stats（请求/降级/检空/限流拒绝计数）
 """
 import hashlib
 import json
 import logging
 import time
+import uuid
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from config.settings import settings
-from utils.logger import get_logger
+from utils.logger import get_logger, request_id_var
 
 logger = get_logger("api")
 
@@ -36,17 +42,25 @@ app = FastAPI(
 
 @app.middleware("http")
 async def request_logging(request: Request, call_next):
-    """请求日志：方法/路径/状态码/耗时。健康检查降噪（不打日志）。"""
+    """请求日志 + request_id 全链路 + 请求计数。健康检查降噪（不计数不打日志）。"""
     if request.url.path == "/health":
         return await call_next(request)
+    # request_id：优先透传上游/网关生成的（长度封顶防头滥用），否则本服务生成
+    request_id = (request.headers.get("x-request-id") or "").strip()[:64] \
+        or uuid.uuid4().hex[:16]
+    request_id_var.set(request_id)
+    from storage.cache import incr_counter
+    from storage.usage import STATS_REQUESTS
+    incr_counter(STATS_REQUESTS)
     started = time.perf_counter()
     response = await call_next(request)
     latency_ms = round((time.perf_counter() - started) * 1000)
+    response.headers["X-Request-Id"] = request_id
     logger.info(
         "%s %s -> %s %sms",
         request.method, request.url.path, response.status_code, latency_ms,
         extra={"path": request.url.path, "status": response.status_code,
-               "latency_ms": latency_ms},
+               "latency_ms": latency_ms, "request_id": request_id},
     )
     return response
 
@@ -63,8 +77,21 @@ def verify_api_key(x_api_key: str = Header(default="")) -> None:
         )
 
 
+def _key_hash(x_api_key: str) -> str | None:
+    """认证态判定 + Key 哈希（不落原始密钥）：有效 Key → 16 位十六进制，否则 None。"""
+    if API_KEY and x_api_key == API_KEY:
+        return hashlib.sha256(x_api_key.encode()).hexdigest()[:16]
+    return None
+
+
+def _caller_key_id(x_api_key: str) -> str:
+    """用量记账的 key 维度身份：认证态 key:{哈希}，匿名 anon。"""
+    key_hash = _key_hash(x_api_key)
+    return f"key:{key_hash}" if key_hash else "anon"
+
+
 def make_rate_limiter(scope: str):
-    """限流依赖工厂。
+    """限流依赖工厂（批次一：并发防护第一件套）。
 
     用法：dependencies=[Depends(make_rate_limiter("ask"))]——每个路由一个
     独立作用域（ask 与 search 的配额互不挤占）。
@@ -73,29 +100,31 @@ def make_rate_limiter(scope: str):
       之后、XFF 由反代覆写；直连部署时该头可被伪造，属已知局限）
     - 配额：ask 区分认证态（RATE_LIMIT_ASK_AUTH）与匿名态（RATE_LIMIT_ASK_ANON），
       search 统一用 RATE_LIMIT_SEARCH；窗口统一 RATE_LIMIT_WINDOW_SECONDS
-    - 超限 → 429 + Retry-After（秒）；Redis 不可用 → 放行（故障不拦客）
+    - 超限 → 429 + Retry-After（秒）+ 限流拒绝计数进 stats；Redis 不可用 → 放行
     """
     def _rate_limit(request: Request, x_api_key: str = Header(default="")) -> None:
-        authenticated = bool(API_KEY) and x_api_key == API_KEY
+        from storage.cache import check_rate_limit, incr_counter
+        from storage.usage import STATS_RATE_LIMITED
+        key_hash = _key_hash(x_api_key)
         if scope == "ask":
-            limit = (settings.RATE_LIMIT_ASK_AUTH if authenticated
+            limit = (settings.RATE_LIMIT_ASK_AUTH if key_hash
                      else settings.RATE_LIMIT_ASK_ANON)
         else:
             limit = settings.RATE_LIMIT_SEARCH
-        if authenticated:
-            identity = "key:" + hashlib.sha256(x_api_key.encode()).hexdigest()[:16]
+        if key_hash:
+            identity = "key:" + key_hash
         else:
             forwarded = request.headers.get("x-forwarded-for", "")
             ip = (forwarded.split(",")[0].strip() if forwarded
                   else (request.client.host if request.client else "unknown"))
             identity = "ip:" + ip
-        from storage.cache import check_rate_limit
         allowed = check_rate_limit(
             f"ratelimit:{scope}:{identity}",
             limit=limit,
             window=settings.RATE_LIMIT_WINDOW_SECONDS,
         )
         if not allowed:
+            incr_counter(STATS_RATE_LIMITED)
             logger.warning("限流触发", extra={
                 "event": "rate_limited", "scope": scope, "path": request.url.path})
             raise HTTPException(
@@ -221,33 +250,49 @@ def api_delete_document(doc_name: str):
     return {"status": "deleted", "doc_name": doc_name, "chunks_removed": deleted}
 
 @app.post("/api/ask", dependencies=[Depends(make_rate_limiter("ask")), Depends(verify_api_key)])
-def api_ask(req: AskRequest):
+def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
     """文档问答：完整 RAG 链路（检索 → 生成 → 引用溯源）。
 
     两种响应形态（同一端点，stream 参数切换）：
-    - stream=false（默认）：完整 JSON——answer + sources + session_id
+    - stream=false（默认）：完整 JSON——answer + sources + session_id + usage
     - stream=true：SSE 真流式——session → retrieved → delta×N → done；失败 → error
+      （done 事件带 usage 字段）
     多轮对话：带 session_id 按分层记忆装配历史；不带则新建会话并回传 session_id。
+    用量记账（批次二）：LLM 调用成功后 token 用量落 Redis 三维度；
+    降级/检空计数进 stats（Redis 不可用全部静默跳过）。
     """
     from agent.graph import ask, ask_stream
+    from storage.cache import incr_counter
     from storage.chat_store import assemble_history, new_session_id, save_exchange
     from storage.embedder import embed_texts
+    from storage.usage import STATS_DEGRADED, STATS_EMPTY_RETRIEVAL, record_usage
 
     query_vector = embed_texts([req.question.strip()])[0]
     history = assemble_history(req.session_id, query_vector) if req.session_id else []
     session_id = req.session_id or new_session_id()
+    key_id = _caller_key_id(x_api_key)
+    request_id = request_id_var.get()   # 流式段在新任务里执行，需显式恢复请求上下文
 
     if req.stream:
         def _event_stream():
+            request_id_var.set(request_id)
             final = None
             for event in ask_stream(req.question, doc_name=req.doc_name,
                                     top_k=req.top_k, query_vector=query_vector,
                                     history=history, session_id=session_id):
                 if event["type"] == "done":
                     final = event
+                elif event["type"] == "error":
+                    incr_counter(STATS_DEGRADED)
+                elif event["type"] == "retrieved" and not event.get("contexts"):
+                    incr_counter(STATS_EMPTY_RETRIEVAL)
                 yield _sse(event)
             if final and final["answer"]:
                 save_exchange(session_id, req.question, final["answer"], query_vector)
+            if final and final.get("usage"):
+                record_usage(session_id=session_id, key_id=key_id,
+                             input_tokens=final["usage"]["input_tokens"],
+                             output_tokens=final["usage"]["output_tokens"])
 
         return StreamingResponse(
             _event_stream(),
@@ -261,6 +306,7 @@ def api_ask(req: AskRequest):
         save_exchange(session_id, req.question, result["answer"], query_vector)
 
     if result["llm_error"]:
+        incr_counter(STATS_DEGRADED)
         return {
             "status": "degraded",
             "detail": f"生成失败: {result['llm_error']}",
@@ -268,6 +314,13 @@ def api_ask(req: AskRequest):
             "results": result["contexts"],
             "session_id": session_id,
         }
+    if not result["contexts"]:
+        incr_counter(STATS_EMPTY_RETRIEVAL)
+    usage_md = result.get("usage")
+    if usage_md:
+        record_usage(session_id=session_id, key_id=key_id,
+                     input_tokens=usage_md["input_tokens"],
+                     output_tokens=usage_md["output_tokens"])
     return {
         "status": "ok",
         "query": req.question,
@@ -275,4 +328,26 @@ def api_ask(req: AskRequest):
         "sources": result["sources"],
         "contexts": result["contexts"],
         "session_id": session_id,
+        "usage": usage_md,
     }
+
+
+@app.get("/api/usage", dependencies=[Depends(verify_api_key)])
+def api_usage(session_id: str = "", x_api_key: str = Header(default="")):
+    """token 用量查询。
+
+    ?session_id=x → 同时返回该会话维度；不带参数 → 只返回 key 与全局维度。
+    key 维度 = 调用方身份（认证态按 Key 哈希，匿名态聚合在 anon）。
+    """
+    from storage.usage import get_usage
+    return get_usage(session_id=session_id or None, key_id=_caller_key_id(x_api_key))
+
+
+@app.get("/api/stats", dependencies=[Depends(verify_api_key)])
+def api_stats():
+    """运行状态：请求 / 降级 / 检空 / 限流拒绝计数。
+
+    requests 含本次查询自身；计数器无 TTL，Redis 重启清零。
+    """
+    from storage.usage import get_stats
+    return get_stats()

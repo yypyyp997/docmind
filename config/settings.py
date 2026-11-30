@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     CHAT_RECALL_TOP_K: int = 4  # 更早历史的语义召回条数
     CHAT_CONTEXT_BUDGET_CHARS: int = 6000  # 历史装配的字符预算（从新到旧装，超了即停）
 
-    # ---- 并发防护（限流 + 超时 + 重试）----
+    # ---- 并发防护（批次一：限流 + 超时 + 重试）----
     RATE_LIMIT_ASK_AUTH: int = Field(10, ge=1)         # /api/ask 认证态：每窗口请求次数
     RATE_LIMIT_ASK_ANON: int = Field(5, ge=1)          # /api/ask 匿名态：每窗口请求次数
     RATE_LIMIT_SEARCH: int = Field(30, ge=1)           # /api/search：每窗口请求次数
@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     RETRY_BASE_DELAY: float = Field(0.5, ge=0)         # 首次重试等待秒数（指数退避基数）
     LLM_TIMEOUT_SECONDS: int = Field(60, ge=1)         # LLM 单次调用超时（秒；流式 = chunk 间空闲超时）
     EMBED_TIMEOUT_SECONDS: int = Field(15, ge=1)       # 向量化单批次超时（秒）
+
+    # ---- 可观测性（批次二：用量记账 TTL）----
+    USAGE_SESSION_TTL_SECONDS: int = Field(604800, ge=1)    # 会话维度计数 TTL（7 天，写入刷新）
+    USAGE_KEY_TTL_SECONDS: int = Field(2592000, ge=1)       # 密钥维度计数 TTL（30 天，写入刷新）
 
     @field_validator("DASHSCOPE_API_KEY", "API_KEY", mode="before")
     @classmethod

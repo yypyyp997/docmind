@@ -47,12 +47,29 @@ def cache_set(key: str, value: str, ttl: int = 300) -> bool:
         return False
 
 def incr_counter(key: str) -> int:
-    """计数器 +1（降级率/检空率/限流计数）。Redis 不可用 → 0。"""
+    """计数器 +1（运行计数/限流计数）。Redis 不可用 → 0。"""
     client = _get_client()
     if client is None:
         return 0
     try:
         return client.incr(key)
+    except redis.RedisError:
+        return 0
+
+def incr_by(key: str, amount: int, ttl: int | None = None) -> int:
+    """计数器 +amount（用量记账：token 数不是 +1）。
+
+    给 ttl 时每次写入都刷新过期——会话/密钥维度的键空间无界，
+    靠「活跃即续期」防止冷数据常驻。Redis 不可用 → 0。
+    """
+    client = _get_client()
+    if client is None:
+        return 0
+    try:
+        value = client.incrby(key, amount)
+        if ttl is not None:
+            client.expire(key, ttl)
+        return value
     except redis.RedisError:
         return 0
 
