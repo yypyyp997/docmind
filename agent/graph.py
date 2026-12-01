@@ -25,6 +25,14 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
   Redis 三维度。流式形态的 usage 随最后一个 chunk 到达（服务端契约：末帧带全量
   计费），挂在该 chunk 上经 chunks 聚合后仍是全量；两种形态共用 generate 节点的
   抽取代码（编排单源原则不破）
+
+批次四（注入防线）：
+- 机制层清洗：检索内容在渲染进提示词前经 sanitize_context 清洗（fitness 9.22
+  双层防御的机制层；提示词层在 qa_prompt 规则 8-10）。清洗点唯一——_generate
+  里 JSON 与流式共用；contexts/sources 保持原始内容（清洗只作用于提示词，
+  不污染展示与溯源）
+- injection_flagged 进图状态：本轮被标记的疑似指令片段数，api 层据此计数进
+  stats（观测职责在 api 层，图不碰存储——沿用批次二的分层）
 """
 import re
 from typing import TypedDict
@@ -39,6 +47,7 @@ from agent.prompts.qa_prompt import QA_SYSTEM_PROMPT, QA_USER_PROMPT
 from config.settings import settings
 from utils.logger import get_logger
 from utils.resilience import call_with_retry
+from utils.sanitize import sanitize_context
 
 logger = get_logger("agent.graph")
 
@@ -47,14 +56,15 @@ class QAState(TypedDict):
     question: str                    # 用户问题
     doc_name: str                    # 可选文档过滤（"" = 不过滤）
     top_k: int                       # 返回切片数
-    contexts: list[dict]             # 检索切片（searcher 返回结构）
+    contexts: list[dict]             # 检索切片（searcher 返回结构，原始内容）
     query_vector: list[float] | None  # 问题向量（复用：知识库检索 + 会话召回）
     history: list[dict]              # 装配好的对话历史 [{"role","content"}]
-    context_text: str                # 编号后的检索内容文本
+    context_text: str                # 编号后的检索内容文本（已清洗）
     answer: str                      # LLM 生成的答案原文
     sources: list[dict]              # 溯源结构（引用解析结果）
     llm_error: str                   # LLM 调用失败信息（空 = 成功）
     usage: dict | None               # 本轮 token 用量（usage_metadata 归一化；空检索/异常 → None）
+    injection_flagged: int           # 本轮检索内容中被清洗机制标记的疑似指令片段数（批次四）
 
 def _retrieve(state: QAState) -> dict:
     """检索节点：两阶段检索（召回→精排），失败降级为纯向量。"""
@@ -72,7 +82,10 @@ def _retrieve(state: QAState) -> dict:
     return {"contexts": results}
 
 def _format_context(contexts: list[dict]) -> str:
-    """切片编号组装：[1] 标题路径 (文档 p页)\n内容\n\n[2] ..."""
+    """切片编号组装：[1] 标题路径 (文档 p页)\n内容\n\n[2] ...
+
+    注意：清洗发生在 _generate（唯一调用点）——这里只管排版，不做内容改写。
+    """
     parts = []
     for i, ctx in enumerate(contexts, 1):
         page = f" p{ctx['page']}" if ctx.get("page") else ""
@@ -200,8 +213,24 @@ def _make_llm() -> _QwenChatModel:
 
 def _generate(state: QAState, config: RunnableConfig) -> dict:
     """生成节点：ChatModel 消息式调用。config 必须透传给模型——
-    LangGraph 的 messages 流式模式靠 config 里的回调链收到 token。"""
-    context_text = _format_context(state["contexts"])
+    LangGraph 的 messages 流式模式靠 config 里的回调链收到 token。
+
+    注入防线（批次四）：检索内容渲染进提示词前过机制层清洗——疑似指令片段
+    包上〔疑似指令片段：…〕标记（提示词规则 9 与之配对），片段数进图状态。
+    清洗只作用于提示词文本；state["contexts"] 保持原始内容，sources 溯源
+    展示的是文档原貌（显示层不是注入面）。
+    """
+    flagged = 0
+    cleaned_contexts = []
+    for ctx in state["contexts"]:
+        text, n = sanitize_context(ctx.get("content") or "")
+        flagged += n
+        cleaned_contexts.append({**ctx, "content": text})
+    context_text = _format_context(cleaned_contexts)
+    if flagged:
+        logger.warning("检索内容命中疑似注入 %s 处", flagged,
+                       extra={"event": "injection_flagged", "count": flagged,
+                              "question": state["question"][:50]})
 
     # 检索为空：跳过 LLM 调用（省钱+省延迟），直接诚实说不知道
     if not state["contexts"]:
@@ -210,6 +239,7 @@ def _generate(state: QAState, config: RunnableConfig) -> dict:
             "answer": "知识库中没有相关内容。",
             "llm_error": "",
             "usage": None,
+            "injection_flagged": 0,
         }
 
     llm = _make_llm()
@@ -228,16 +258,18 @@ def _generate(state: QAState, config: RunnableConfig) -> dict:
         if not answer.strip():
             # 空回答也是烧了 token 的——照记（降级但计费）
             return {"context_text": context_text, "llm_error": "LLM 返回了空回答",
-                    "usage": usage_md}
+                    "usage": usage_md, "injection_flagged": flagged}
         return {
             "context_text": context_text,
             "answer": answer.strip(),
             "llm_error": "",
             "usage": usage_md,
+            "injection_flagged": flagged,
         }
     except Exception as e:
         logger.warning("LLM 调用失败: %s", e)
-        return {"context_text": context_text, "llm_error": str(e)[:200]}
+        return {"context_text": context_text, "llm_error": str(e)[:200],
+                "injection_flagged": flagged}
 
 def _parse_citations(answer: str, contexts: list[dict]) -> list[dict]:
     """解析答案中的 [n] 引用 → 结构化 sources（图与流式路径共用）。"""
@@ -294,6 +326,7 @@ def ask(question: str, doc_name: str = "", top_k: int | None = None,
         "sources": [],
         "llm_error": "",
         "usage": None,
+        "injection_flagged": 0,
     })
     return result
 
@@ -308,8 +341,9 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
       session   首个事件，带回 session_id（客户端续会话用）
       retrieved 检索完成，带 contexts（客户端可先渲染引用来源）
       delta     增量答案文本（顺序拼接即全量）
-      done      生成结束：全量 answer + sources + session_id + usage（批次二增量字段）
-      error     失败（之后不再有事件）
+      done      生成结束：全量 answer + sources + session_id + usage（批次二）
+                + injection_flagged（批次四）
+      error     失败（之后不再有事件；批次四起带 injection_flagged 供计数）
     会话持久化与用量记账由 api 层在 done 事件后完成（agent 层不碰存储）。
     """
     top_k = top_k or settings.SEARCH_TOP_K
@@ -330,6 +364,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
             "sources": [],
             "llm_error": "",
             "usage": None,
+            "injection_flagged": 0,
         },
         stream_mode=["messages", "updates"],
     )
@@ -338,6 +373,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
     chunks: list[str] = []
     sources: list[dict] = []
     usage: dict | None = None
+    flagged = 0
     try:
         for mode, payload in stream:
             if mode == "messages":
@@ -353,9 +389,11 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
                         yield {"type": "retrieved", "contexts": contexts}
                     elif node_name == "generate":
                         usage = update.get("usage") or usage
+                        flagged = update.get("injection_flagged", 0) or 0
                         llm_error = update.get("llm_error", "")
                         if llm_error:
-                            yield {"type": "error", "detail": llm_error}
+                            yield {"type": "error", "detail": llm_error,
+                                   "injection_flagged": flagged}
                             return
                         if not chunks and update.get("answer"):
                             # 空检索直通：答案不经 LLM 流式生成，从节点更新里取出
@@ -365,11 +403,11 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
                         sources = update.get("sources", [])
     except Exception as e:
         logger.warning("流式执行异常: %s", e)
-        yield {"type": "error", "detail": str(e)[:200]}
+        yield {"type": "error", "detail": str(e)[:200], "injection_flagged": flagged}
         return
 
     answer = "".join(chunks).strip()
     logger.info("流式答案组装完成: 引用 %s 个来源", len(sources),
                 extra={"cited": [s["ref"] for s in sources]})
     yield {"type": "done", "answer": answer, "sources": sources,
-           "session_id": session_id, "usage": usage}
+           "session_id": session_id, "usage": usage, "injection_flagged": flagged}

@@ -13,9 +13,15 @@
 - 旧实现「先 DELETE 文档再 INSERT」存在并发窗口：后到事务的 DELETE 只等
   旧行锁，先到事务提交后的新行不在其删除范围内 → INSERT 撞 UNIQUE 抛
   UniqueViolation（并发首插/交错提交都会触发）；UPSERT 天然免疫
+
+响应缓存失效（批次四）：入库/删除提交成功后递增知识库版本
+（cache.bump_kb_version）——响应缓存键携带版本号，版本一变旧条目失联。
+哈希相同跳过（增量同步）不改内容，不递增版本。bump 失败静默：
+Redis 故障期间缓存读写一起降级，不存在"没失效但还在服务"的窗口。
 """
 import json
 from storage.embedder import embed_texts
+from storage.cache import bump_kb_version
 from storage.db import get_connection, init_tables
 from utils.exceptions import StorageError
 import hashlib
@@ -74,6 +80,7 @@ def save_document(doc_name: str, chunks: list, content_hash: str | None = None) 
                      str(vec)),          # pgvector 接受 "[0.1,2.3,...]" 字符串字面量
                 )
         conn.commit()
+    bump_kb_version()          # 批次四：提交成功才失效——失败静默（Redis 降级契约）
     return len(chunks)
 
 def list_documents() -> list[dict]:
@@ -112,4 +119,6 @@ def delete_document(doc_name: str) -> int:
             cur.execute("DELETE FROM documents WHERE doc_name = %s RETURNING total_chunks", (doc_name,))
             row = cur.fetchone()
             conn.commit()
+    if row:
+        bump_kb_version()      # 批次四：删除同样失效（文档没了，旧答案可能还引用它）
     return row[0] if row else 0

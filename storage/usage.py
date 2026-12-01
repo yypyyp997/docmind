@@ -5,7 +5,8 @@
   会话/密钥维度键空间无界 → 每次写入刷新 TTL（settings.USAGE_*_TTL_SECONDS），
   活跃即续期、冷数据自然过期；全局维度单键 → 无 TTL（Redis 重启清零——
   记账是可观测层不是财务账本，不承诺持久）
-- 计数（前缀 stats:）：请求 / 降级 / 检空 / 限流拒绝（无 TTL，重启清零）
+- 计数（前缀 stats:）：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记
+  （无 TTL，重启清零）
 
 降级契约：Redis 不可用 → 写入静默跳过、读取返回零值——可观测层绝不影响业务。
 """
@@ -19,12 +20,16 @@ STATS_REQUESTS = "stats:requests"
 STATS_DEGRADED = "stats:degraded"
 STATS_EMPTY_RETRIEVAL = "stats:empty_retrieval"
 STATS_RATE_LIMITED = "stats:rate_limited"
+STATS_CACHE_HITS = "stats:cache_hits"                 # 批次四：响应缓存命中次数
+STATS_INJECTION_FLAGGED = "stats:injection_flagged"   # 批次四：检索内容标记出疑似指令的请求数
 
 _STAT_NAMES = {
     "requests": STATS_REQUESTS,
     "degraded": STATS_DEGRADED,
     "empty_retrieval": STATS_EMPTY_RETRIEVAL,
     "rate_limited": STATS_RATE_LIMITED,
+    "cache_hits": STATS_CACHE_HITS,
+    "injection_flagged": STATS_INJECTION_FLAGGED,
 }
 
 _ZERO_SNAPSHOT = {"requests": 0, "input_tokens": 0, "output_tokens": 0}

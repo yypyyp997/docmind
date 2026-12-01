@@ -63,6 +63,10 @@ class Settings(BaseSettings):
     USAGE_SESSION_TTL_SECONDS: int = Field(604800, ge=1)    # 会话维度计数 TTL（7 天，写入刷新）
     USAGE_KEY_TTL_SECONDS: int = Field(2592000, ge=1)       # 密钥维度计数 TTL（30 天，写入刷新）
 
+    # ---- 注入防线 + 响应缓存（批次四）----
+    RESPONSE_CACHE_ENABLED: bool = True     # 响应缓存总开关（生产 kill switch：怀疑缓存投毒即关）
+    RESPONSE_CACHE_TTL_SECONDS: int = Field(600, ge=1)  # 响应缓存条目过期（秒；版本失效之外的时间兜底）
+
     @field_validator("DASHSCOPE_API_KEY", "API_KEY", mode="before")
     @classmethod
     def _strip_secret_whitespace(cls, v):

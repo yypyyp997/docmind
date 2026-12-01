@@ -2,6 +2,7 @@
 
 Redis 计数跨测试累积——涉计数的用例先清 stats:* / usage:* 键；
 RAG 内部全 mock（不消耗真实额度）。
+批次四：stats 扩为六项（+cache_hits / +injection_flagged），精确字典断言同步。
 """
 import json
 import logging
@@ -23,6 +24,9 @@ CTX = [{"heading_path": "依赖注入", "content": "FastAPI 依赖注入系统",
         "doc_name": "features.md", "distance": 0.2}]
 
 USAGE_MD = {"input_tokens": 120, "output_tokens": 45, "total_tokens": 165}
+
+_STATS_ZERO = {"requests": 0, "degraded": 0, "empty_retrieval": 0,
+               "rate_limited": 0, "cache_hits": 0, "injection_flagged": 0}
 
 
 def _flush_prefixes(*prefixes):
@@ -210,18 +214,20 @@ class TestUsageAccounting:
 
 class TestStats:
     def test_counters_reconcile_with_requests(self):
-        """连续请求后计数逐项对上：请求 / 降级 / 检空 / 限流拒绝"""
-        _flush_prefixes("stats:", "ratelimit:")
+        """连续请求后计数逐项对上：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记"""
+        _flush_prefixes("stats:", "ratelimit:", "resp:")
         _json_ask()
         _json_ask()
         assert usage.get_stats() == {"requests": 2, "degraded": 0,
-                                     "empty_retrieval": 0, "rate_limited": 0}
+                                     "empty_retrieval": 0, "rate_limited": 0,
+                                     "cache_hits": 0, "injection_flagged": 0}
 
         resp = _degraded_ask()                              # 降级计数（重试 1 次后仍失败）
         assert resp.json()["status"] == "degraded"
         _empty_ask()                                        # 检空计数
         assert usage.get_stats() == {"requests": 4, "degraded": 1,
-                                     "empty_retrieval": 1, "rate_limited": 0}
+                                     "empty_retrieval": 1, "rate_limited": 0,
+                                     "cache_hits": 0, "injection_flagged": 0}
 
         monkey_limits = pytest.MonkeyPatch()
         monkey_limits.setattr(settings, "RATE_LIMIT_ASK_ANON", 1)
@@ -232,12 +238,14 @@ class TestStats:
         finally:
             monkey_limits.undo()
         assert usage.get_stats() == {"requests": 6, "degraded": 1,
-                                     "empty_retrieval": 1, "rate_limited": 1}
+                                     "empty_retrieval": 1, "rate_limited": 1,
+                                     "cache_hits": 0, "injection_flagged": 0}
 
     def test_stats_endpoint_shape(self):
-        """GET /api/stats：四项计数、整数类型"""
+        """GET /api/stats：六项计数、整数类型"""
         body = client.get("/api/stats").json()
-        assert set(body) == {"requests", "degraded", "empty_retrieval", "rate_limited"}
+        assert set(body) == {"requests", "degraded", "empty_retrieval",
+                             "rate_limited", "cache_hits", "injection_flagged"}
         assert all(isinstance(v, int) for v in body.values())
 
 
@@ -253,8 +261,7 @@ class TestDegradationAndIncrBy:
                                   input_tokens=0, output_tokens=0) is False   # 零用量不记
         assert usage.get_usage(key_id="anon")["global"] == {
             "requests": 0, "input_tokens": 0, "output_tokens": 0}
-        assert usage.get_stats() == {"requests": 0, "degraded": 0,
-                                     "empty_retrieval": 0, "rate_limited": 0}
+        assert usage.get_stats() == dict(_STATS_ZERO)
 
     def test_incr_by_with_ttl_refresh(self):
         """incr_by：按量累加，写入刷新 TTL（会话/密钥维度防冷数据常驻）"""

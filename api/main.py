@@ -15,6 +15,16 @@
 - request_id 全链路：透传/生成 X-Request-Id → contextvars → 日志自动携带 → 响应头返回
 - token 用量记账：dashscope usage → Redis 三维度（会话/密钥/全局），写入方 storage.usage
 - GET /api/usage（用量查询）、GET /api/stats（请求/降级/检空/限流拒绝计数）
+
+批次四（注入防线 + 响应缓存）：
+- /api/ask 接响应缓存：键 = 知识库版本 + 问题 + 历史指纹（多轮正确性要求——
+  历史不进键会把追问答成首轮答案）；入库/删除在 storage 层递增版本即失效，
+  TTL 是时间维度的兜底；RESPONSE_CACHE_ENABLED 是 kill switch
+- 缓存命中跳过检索与 LLM（usage 为 None——不造数据），JSON 直接返回、
+  SSE 按事件契约重放（session → retrieved → delta → done），会话照常持久化
+  （否则下一轮历史缺一轮）
+- 注入计数：图状态的 injection_flagged（本轮被清洗机制标记的疑似指令片段数）
+  → stats.injection_flagged + 响应体/.done 事件透出（可观测增量字段，客户端可忽略）
 """
 import hashlib
 import json
@@ -36,7 +46,7 @@ API_KEY = settings.API_KEY.get_secret_value()    # SecretStr -> 真实值（空 
 app = FastAPI(
     title="DocMind API",
     description="企业文档知识库：语义检索 + 入库管理",
-    version="0.3.0",
+    version="0.4.0",
 )
 
 
@@ -255,17 +265,21 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
 
     两种响应形态（同一端点，stream 参数切换）：
     - stream=false（默认）：完整 JSON——answer + sources + session_id + usage
+      + injection_flagged（批次四）
     - stream=true：SSE 真流式——session → retrieved → delta×N → done；失败 → error
-      （done 事件带 usage 字段）
+      （done 事件带 usage、injection_flagged 字段）
     多轮对话：带 session_id 按分层记忆装配历史；不带则新建会话并回传 session_id。
     用量记账（批次二）：LLM 调用成功后 token 用量落 Redis 三维度；
     降级/检空计数进 stats（Redis 不可用全部静默跳过）。
+    响应缓存（批次四）：命中跳过检索与 LLM；usage 为 None（无调用不造数据）。
     """
     from agent.graph import ask, ask_stream
-    from storage.cache import incr_counter
+    from storage.cache import cache_get, cache_set, get_kb_version, incr_counter
     from storage.chat_store import assemble_history, new_session_id, save_exchange
     from storage.embedder import embed_texts
-    from storage.usage import STATS_DEGRADED, STATS_EMPTY_RETRIEVAL, record_usage
+    from storage.usage import (STATS_CACHE_HITS, STATS_DEGRADED,
+                               STATS_EMPTY_RETRIEVAL, STATS_INJECTION_FLAGGED,
+                               record_usage)
 
     query_vector = embed_texts([req.question.strip()])[0]
     history = assemble_history(req.session_id, query_vector) if req.session_id else []
@@ -273,10 +287,64 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
     key_id = _caller_key_id(x_api_key)
     request_id = request_id_var.get()   # 流式段在新任务里执行，需显式恢复请求上下文
 
+    # ---- 响应缓存探测（批次四）----
+    # 键 = 知识库版本 + 问题 + 历史指纹。历史必须进指纹：同一问题在不同会话
+    # 上下文里答案可以不同，只按 (query, 库版本) 缓存会把追问答成首轮答案。
+    # 版本失效靠 storage 层入库/删除递增（cache.KB_VERSION_KEY），TTL 是时间兜底。
+    cache_key = ""
+    cached = None
+    if settings.RESPONSE_CACHE_ENABLED:
+        history_fp = hashlib.sha256(json.dumps(
+            history, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha256(
+            f"{req.question.strip()}|{history_fp}".encode("utf-8")).hexdigest()[:24]
+        cache_key = f"resp:{get_kb_version()}:{digest}"
+        raw = cache_get(cache_key)
+        if raw:
+            try:
+                candidate = json.loads(raw)
+            except (TypeError, ValueError):
+                candidate = None
+            if candidate and candidate.get("answer"):
+                cached = candidate
+
+    if cached:
+        incr_counter(STATS_CACHE_HITS)
+        save_exchange(session_id, req.question, cached["answer"], query_vector)
+        logger.info("响应缓存命中", extra={"event": "cache_hit"})
+        if req.stream:
+            def _replay_stream():
+                request_id_var.set(request_id)
+                yield _sse({"type": "session", "session_id": session_id})
+                yield _sse({"type": "retrieved", "contexts": cached.get("contexts", [])})
+                yield _sse({"type": "delta", "text": cached["answer"]})
+                yield _sse({"type": "done",
+                            "answer": cached["answer"],
+                            "sources": cached.get("sources", []),
+                            "session_id": session_id,
+                            "usage": None,
+                            "injection_flagged": cached.get("injection_flagged", 0)})
+            return StreamingResponse(
+                _replay_stream(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+        return {
+            "status": "ok",
+            "query": req.question,
+            "answer": cached["answer"],
+            "sources": cached.get("sources", []),
+            "contexts": cached.get("contexts", []),
+            "session_id": session_id,
+            "usage": None,           # 缓存命中没有 LLM 调用——不造数据
+            "injection_flagged": cached.get("injection_flagged", 0),
+        }
+
     if req.stream:
         def _event_stream():
             request_id_var.set(request_id)
             final = None
+            retrieved_contexts: list[dict] = []
             for event in ask_stream(req.question, doc_name=req.doc_name,
                                     top_k=req.top_k, query_vector=query_vector,
                                     history=history, session_id=session_id):
@@ -284,11 +352,26 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
                     final = event
                 elif event["type"] == "error":
                     incr_counter(STATS_DEGRADED)
-                elif event["type"] == "retrieved" and not event.get("contexts"):
-                    incr_counter(STATS_EMPTY_RETRIEVAL)
+                    if event.get("injection_flagged"):
+                        incr_counter(STATS_INJECTION_FLAGGED)
+                elif event["type"] == "retrieved":
+                    retrieved_contexts = event.get("contexts", [])
+                    if not retrieved_contexts:
+                        incr_counter(STATS_EMPTY_RETRIEVAL)
                 yield _sse(event)
             if final and final["answer"]:
                 save_exchange(session_id, req.question, final["answer"], query_vector)
+                if final.get("injection_flagged"):
+                    incr_counter(STATS_INJECTION_FLAGGED)
+                # 缓存回填：只有"检索非空 + 生成成功"的完整回答才值得缓存
+                # （检空的直通话术不占 LLM 成本，缓存它没有收益）
+                if cache_key and retrieved_contexts:
+                    cache_set(cache_key, json.dumps({
+                        "answer": final["answer"],
+                        "sources": final.get("sources", []),
+                        "contexts": retrieved_contexts,
+                        "injection_flagged": final.get("injection_flagged", 0),
+                    }, ensure_ascii=False), ttl=settings.RESPONSE_CACHE_TTL_SECONDS)
             if final and final.get("usage"):
                 record_usage(session_id=session_id, key_id=key_id,
                              input_tokens=final["usage"]["input_tokens"],
@@ -302,6 +385,9 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
 
     result = ask(req.question, doc_name=req.doc_name, top_k=req.top_k,
                  query_vector=query_vector, history=history)
+    flagged = result.get("injection_flagged", 0)
+    if flagged:
+        incr_counter(STATS_INJECTION_FLAGGED)
     if result["answer"]:
         save_exchange(session_id, req.question, result["answer"], query_vector)
 
@@ -313,6 +399,7 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
             "query": req.question,
             "results": result["contexts"],
             "session_id": session_id,
+            "injection_flagged": flagged,
         }
     if not result["contexts"]:
         incr_counter(STATS_EMPTY_RETRIEVAL)
@@ -321,6 +408,14 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
         record_usage(session_id=session_id, key_id=key_id,
                      input_tokens=usage_md["input_tokens"],
                      output_tokens=usage_md["output_tokens"])
+    # 缓存回填：与流式同条件（检索非空 + 生成成功才缓存）
+    if cache_key and result["answer"] and result["contexts"]:
+        cache_set(cache_key, json.dumps({
+            "answer": result["answer"],
+            "sources": result["sources"],
+            "contexts": result["contexts"],
+            "injection_flagged": flagged,
+        }, ensure_ascii=False), ttl=settings.RESPONSE_CACHE_TTL_SECONDS)
     return {
         "status": "ok",
         "query": req.question,
@@ -329,6 +424,7 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
         "contexts": result["contexts"],
         "session_id": session_id,
         "usage": usage_md,
+        "injection_flagged": flagged,
     }
 
 
@@ -345,7 +441,7 @@ def api_usage(session_id: str = "", x_api_key: str = Header(default="")):
 
 @app.get("/api/stats", dependencies=[Depends(verify_api_key)])
 def api_stats():
-    """运行状态：请求 / 降级 / 检空 / 限流拒绝计数。
+    """运行状态：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记 计数。
 
     requests 含本次查询自身；计数器无 TTL，Redis 重启清零。
     """

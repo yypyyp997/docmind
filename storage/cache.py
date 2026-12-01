@@ -1,4 +1,4 @@
-"""Redis 缓存层：会话热缓存 + 计数器 + 限流（Phase 5）。
+"""Redis 缓存层：会话热缓存 + 计数器 + 限流 + 响应缓存失效锚点（Phase 5 / 批次四）。
 
 降级原则（架构红线）：Redis 挂了/没配 REDIS_URL，所有函数静默降级
 （返回 None/False/0），绝不抛异常——Redis 是加速层不是必需依赖，
@@ -9,6 +9,10 @@ from config.settings import settings
 import redis
 
 _client = None
+
+# 知识库版本计数器（批次四）：响应缓存的失效锚点——
+# 入库/删除成功 → storage 层 +1；缓存键携带版本号，版本变了旧条目自然失联
+KB_VERSION_KEY = "kb:version"
 
 def _get_client():
     """惰性单例连接。REDIS_URL 未配置或连接失败 → None（降级信号）。"""
@@ -70,6 +74,34 @@ def incr_by(key: str, amount: int, ttl: int | None = None) -> int:
         if ttl is not None:
             client.expire(key, ttl)
         return value
+    except redis.RedisError:
+        return 0
+
+def get_kb_version() -> int:
+    """当前知识库版本号（0 起，入库/删除每次 +1）。
+
+    Redis 不可用 → 0：此时 cache_get 同样不可用（整体降级），
+    缓存根本不会有命中，版本号取 0 无新鲜度风险。
+    """
+    client = _get_client()
+    if client is None:
+        return 0
+    try:
+        return int(client.get(KB_VERSION_KEY) or 0)
+    except (redis.RedisError, TypeError, ValueError):
+        return 0
+
+def bump_kb_version() -> int:
+    """知识库版本 +1（storage 层在入库/删除提交成功后调用）。
+
+    失败静默返回 0：版本丢失的后果只是少一次失效机会，且 TTL 兜底；
+    Redis 故障期间缓存读写一起降级，不存在"版本没加但缓存还在服务"的窗口。
+    """
+    client = _get_client()
+    if client is None:
+        return 0
+    try:
+        return client.incr(KB_VERSION_KEY)
     except redis.RedisError:
         return 0
 
