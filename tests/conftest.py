@@ -1,9 +1,19 @@
-"""pytest 全局夹具：并发防护参数的测试隔离。
+"""pytest 全局夹具：测试库隔离 + 并发防护参数的测试隔离。
 
-限流计数落在真实 Redis（与生产同路径），跨测试累积——默认把限额放大到
-套件内永不触发，保证既有端点测试不受批次一影响；限流行为本身由
-test_rate_limit.py 用小限额显式测试（用例内自行覆盖这里的放大值）。
+测试库隔离（批次三接线）：必须在 config.settings 实例化之前设 ENV=test——
+settings 单例在第一次 import 时就定格（环境变量 > .env），事后再改
+os.environ 无效。db.py 已改用 ACTIVE_DATABASE_URL，ENV=test 把整个套件
+指到 TEST_DATABASE_URL（本地 .env 与 CI 环境变量均已提供，CI 的
+docmind_test 库也已创建并迁移）。
+并发防护参数：限流计数落在真实 Redis（与生产同路径），跨测试累积——
+默认把限额放大到套件内永不触发，保证既有端点测试不受批次一影响；
+限流行为本身由 test_rate_limit.py 用小限额显式测试（用例内自行覆盖）。
 """
+import os
+
+# 顺序是承重墙：先设 ENV，再 import settings（单例只实例化一次）
+os.environ.setdefault("ENV", "test")
+
 import pytest
 
 from config.settings import settings

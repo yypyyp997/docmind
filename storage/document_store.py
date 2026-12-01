@@ -4,6 +4,15 @@
 - save_document 把「文档登记 + 全部 Chunk 入库」放进同一个事务，
   commit 一次生效——要么全入库，要么全回滚，不存在半截文档
 - 用 database-level 真事务实现 v1「工程原子」想要的效果
+
+并发语义（批次三）：同文档并发提交不炸、不重、最后写入者胜。
+- 文档登记用单条 UPSERT（ON CONFLICT (doc_name) DO UPDATE）：并发事务
+  在文档行锁上排队，拿到的是前一个事务提交后的最新行；行锁持有到本事务
+  commit，「删旧 chunk + 插新 chunk」都在锁内完成——整个替换段被行锁
+  串行化，先提交者整段生效、后提交者整段覆盖
+- 旧实现「先 DELETE 文档再 INSERT」存在并发窗口：后到事务的 DELETE 只等
+  旧行锁，先到事务提交后的新行不在其删除范围内 → INSERT 撞 UNIQUE 抛
+  UniqueViolation（并发首插/交错提交都会触发）；UPSERT 天然免疫
 """
 import json
 from storage.embedder import embed_texts
@@ -24,7 +33,8 @@ def get_stored_hash(doc_name: str) -> str | None:
     return row[0] if row else None
 
 def save_document(doc_name: str, chunks: list, content_hash: str | None = None) -> int:
-    """保存文档 + 全部 Chunk + 向量化（单事务原子化）。
+    """保存文档 + 全部 Chunk + 向量化（单事务原子化 + 并发安全）。
+
     流程：入库前先批量向量化（API 失败则整体失败，不产生半截数据——
     向量化在事务外完成，事务内只做纯数据库操作）。
     :param content_hash: 文档内容哈希（可选）。提供时：与已存哈希相同则跳过入库（增量同步）。
@@ -38,12 +48,21 @@ def save_document(doc_name: str, chunks: list, content_hash: str | None = None) 
     vectors = embed_texts(texts)          # 失败抛 EmbeddingError，事务还没开始
     with get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM documents WHERE doc_name = %s", (doc_name,))
+            # 文档登记：单条 UPSERT——并发同文档在此排队拿行锁，
+            # 冲突路径更新原行（id 稳定），不存在撞 UNIQUE 的窗口
             cur.execute(
-                "INSERT INTO documents (doc_name, total_chunks, content_hash) VALUES (%s, %s ,%s) RETURNING id",
+                """INSERT INTO documents (doc_name, total_chunks, content_hash)
+                   VALUES (%s, %s, %s)
+                   ON CONFLICT (doc_name) DO UPDATE
+                   SET total_chunks = EXCLUDED.total_chunks,
+                       content_hash = EXCLUDED.content_hash,
+                       ingested_at = NOW()
+                   RETURNING id""",
                 (doc_name, len(chunks), content_hash),
             )
             doc_id = cur.fetchone()[0]
+            # 全量替换 chunk：删旧插新都在文档行锁的保护范围内（本事务 commit 前不释放）
+            cur.execute("DELETE FROM chunks WHERE doc_id = %s", (doc_id,))
             for c, vec in zip(chunks, vectors):
                 cur.execute(
                     """INSERT INTO chunks

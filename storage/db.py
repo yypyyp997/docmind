@@ -1,7 +1,11 @@
 """存储层：PostgreSQL 连接管理 + 建表。
 
 设计：
-- 连接参数从 .env 读（DATABASE_URL），缺省回退本地默认地址——CI 没有 PG 也不炸
+- 连接串走 settings.ACTIVE_DATABASE_URL——ENV 决定开发库/测试库，
+  与 alembic/env.py 同一开关（批次三接线修正：原先直连 DATABASE_URL，
+  测试里事后设 os.environ 对已实例化的 settings 单例无效，本地跑测试
+  会把测试数据写进开发库；conftest 现在在 settings 实例化之前设 ENV=test，
+  套件统一走测试库）
 - get_connection() 每次返回独立连接（简单可靠；连接池等上量后再优化——记录在案）
 - init_tables() 幂等：CREATE TABLE IF NOT EXISTS，跑多少遍表结构都一样
 """
@@ -14,10 +18,10 @@ from utils.exceptions import StorageError
 def get_connection():
     """返回一个新的独立数据库连接。用完由调用方 close（配合 with 使用）。
 
-    连接串统一从 config.settings 读取（.env 驱动，配置中心唯一来源）。
+    目标库由 settings.ENV 决定（dev=开发库 / test=测试库）。
     """
     try:
-        return psycopg.connect(settings.DATABASE_URL)
+        return psycopg.connect(settings.ACTIVE_DATABASE_URL)
     except psycopg.OperationalError as e:
         raise StorageError(f"数据库连接失败（服务没起？地址密码对吗？）: {e}") from e
 
