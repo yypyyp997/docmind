@@ -1,0 +1,209 @@
+"""检索评估 harness（批次五）：黄金集驱动的检索层评估——评估先行，当批次六的尺子。
+
+黄金集：evaluation/golden_set.jsonl（62 条，标注经 validate_golden.py 机器验证）
+指标（doc 级判定：结果 chunk 的 doc_name 落在标注相关文档集合内即命中）：
+- recall@k:  top-k 覆盖的相关文档比例（多相关文档按比例计分）
+- MRR:       第一个相关文档排名（1 起）的倒数，全序计算
+- hit@3:     top3 的 content+heading_path 含任一标注关键词（兼容 ADR-002 口径）
+双管线对照：vector（纯向量 top10）/ rerank（召回 20 + 精排 10）。
+embedding 全量批量一次，两条管线复用同一查询向量——embedding 调用数与管线数无关。
+切片汇总：总体 + 按 domain / lang_target / difficulty，逐例与汇总存档 evaluation/results/。
+
+用法：
+    python evaluation/golden_eval.py                     # 双管线全量 + 存档
+    python evaluation/golden_eval.py --mode vector       # 只跑单管线
+    python evaluation/golden_eval.py --limit 5           # 试跑前 5 条
+    python evaluation/golden_eval.py --tag baseline      # 存档标签（批次六 before 用 baseline）
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+GOLDEN_PATH = ROOT / "evaluation" / "golden_set.jsonl"
+RESULTS_DIR = ROOT / "evaluation" / "results"
+K_LIST = (3, 5, 10)
+K_MAX = max(K_LIST)
+RECALL_K = 20  # rerank 两阶段召回宽度（与线上 search_with_rerank 默认一致）
+
+
+# ---------- 指标纯函数（顶层仅标准库依赖，可独立于项目环境测试）----------
+
+def doc_recall_at_k(results: list[dict], relevant: set[str], k: int) -> float:
+    """doc 级 recall@k：top-k 覆盖的相关文档比例（同一文档多个 chunk 只计一次）。
+
+    陷阱记录：top-k 里的是 chunk 不是文档，同一文档多 chunk 同时命中时
+    必须按 doc_name 去重，否则 recall 会超过 1（基线实测 vector recall@10=4.6
+    的教训——chunk 计数当文档计数）。
+    """
+    if not relevant:
+        return 0.0
+    hit_docs = {r.get("doc_name") for r in results[:k] if r.get("doc_name") in relevant}
+    return len(hit_docs) / len(relevant)
+
+
+def doc_mrr(results: list[dict], relevant: set[str]) -> float:
+    """doc 级 MRR：第一个相关文档排名（1 起）的倒数；未命中 0；多相关取最优排名。"""
+    for i, r in enumerate(results, 1):
+        if r.get("doc_name") in relevant:
+            return 1.0 / i
+    return 0.0
+
+
+def keyword_hit_at_k(results: list[dict], keywords: list[str], k: int) -> bool:
+    """ADR-002 口径 hit@k：top-k 的 content+heading_path 含任一关键词即命中。"""
+    for r in results[:k]:
+        blob = (r.get("content") or "") + (r.get("heading_path") or "")
+        if any(kw in blob for kw in keywords):
+            return True
+    return False
+
+
+# ---------- 评估主流程（检索依赖 lazy import，测试环境不触发 .env/DB/API）----------
+
+def load_golden() -> list[dict]:
+    cases = [
+        json.loads(line)
+        for line in GOLDEN_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if not cases:
+        raise SystemExit(f"黄金集为空: {GOLDEN_PATH}")
+    return cases
+
+
+def run_mode(
+    mode: str,
+    cases: list[dict],
+    qvecs: list[list[float]],
+    k_list: tuple[int, ...],
+) -> list[dict]:
+    """跑单条管线；embedding 由调用方批量提供，本函数只做检索与打分。"""
+    from retrieval.searcher import search, search_with_rerank
+
+    rows: list[dict] = []
+    for i, c in enumerate(cases, 1):
+        relevant = set(c["relevant_doc_names"])
+        qvec = qvecs[i - 1]
+        if mode == "vector":
+            results = search(c["query"], top_k=K_MAX, query_vector=qvec)
+        elif mode == "rerank":
+            results = search_with_rerank(c["query"], recall_k=RECALL_K, top_n=K_MAX, query_vector=qvec)
+        else:
+            raise ValueError(f"未知模式: {mode}")
+        rank = next(
+            (j for j, r in enumerate(results, 1) if r["doc_name"] in relevant), None
+        )
+        row = {
+            "id": c["id"],
+            "mode": mode,
+            "domain": c["domain"],
+            "lang_target": c["lang_target"],
+            "difficulty": c["difficulty"],
+            "ranked_docs": [r["doc_name"] for r in results],
+            "first_relevant_rank": rank,
+            "mrr": doc_mrr(results, relevant),
+            "hit@3": keyword_hit_at_k(results, c["keywords"], 3),
+        }
+        for k in k_list:
+            row[f"recall@{k}"] = doc_recall_at_k(results, relevant, k)
+        rows.append(row)
+        print(f"  [{i:>3}/{len(cases)}] {c['id']} rank={rank if rank else '-'} mrr={row['mrr']:.2f}")
+    return rows
+
+
+def _avg(rows: list[dict], key: str) -> float:
+    vals = [r[key] for r in rows]
+    return sum(vals) / len(vals) if vals else 0.0
+
+
+def _slice_avg(sub: list[dict], k_list: tuple[int, ...]) -> dict:
+    out: dict = {"n": len(sub), "mrr": round(_avg(sub, "mrr"), 4)}
+    out["hit@3"] = round(sum(1 for r in sub if r["hit@3"]) / len(sub), 4) if sub else 0.0
+    for k in k_list:
+        out[f"recall@{k}"] = round(_avg(sub, f"recall@{k}"), 4)
+    return out
+
+
+def summarize(rows: list[dict], k_list: tuple[int, ...]) -> dict:
+    """总体 + 切片（domain / lang_target / difficulty）汇总。"""
+    summary = {"overall": _slice_avg(rows, k_list)}
+    for dim in ("domain", "lang_target", "difficulty"):
+        summary[dim] = {
+            val: _slice_avg([r for r in rows if r[dim] == val], k_list)
+            for val in sorted({r[dim] for r in rows})
+        }
+    return summary
+
+
+def print_summary(mode: str, summary: dict, k_list: tuple[int, ...]) -> None:
+    o = summary["overall"]
+    ks = "  ".join(f"recall@{k}={o[f'recall@{k}']:.3f}" for k in k_list)
+    print(f"\n[{mode}] 总体 n={o['n']}  {ks}  MRR={o['mrr']:.3f}  hit@3={o['hit@3']:.3f}")
+    for dim in ("lang_target", "difficulty", "domain"):
+        for val, s in summary[dim].items():
+            ks2 = " ".join(f"@{k}={s[f'recall@{k}']:.2f}" for k in k_list)
+            print(f"  {dim}={val:<10} n={s['n']:>3}  recall {ks2}  mrr={s['mrr']:.2f}  hit3={s['hit@3']:.2f}")
+
+
+def save_archive(
+    rows_by_mode: dict[str, list[dict]],
+    summaries: dict[str, dict],
+    tag: str,
+) -> Path:
+    """逐例明细 + 汇总写 evaluation/results/（该目录已 gitignore，存档不进仓库）。"""
+    RESULTS_DIR.mkdir(exist_ok=True)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    path = RESULTS_DIR / f"golden_{tag}_{ts}.jsonl"
+    with path.open("w", encoding="utf-8") as f:
+        for mode, rows in rows_by_mode.items():
+            for r in rows:
+                f.write(json.dumps({"type": "case", **r}, ensure_ascii=False) + "\n")
+            f.write(json.dumps({"type": "summary", "mode": mode, **summaries[mode]}, ensure_ascii=False) + "\n")
+    return path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="黄金集检索评估 harness（批次五）")
+    parser.add_argument("--mode", choices=["vector", "rerank", "both"], default="both")
+    parser.add_argument("--limit", type=int, default=None, help="只跑前 N 条（试跑）")
+    parser.add_argument("--tag", default="run", help="存档文件名标签；基线存档建议 --tag baseline")
+    parser.add_argument("--no-save", action="store_true", help="不写存档（试跑用）")
+    args = parser.parse_args()
+
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    from storage.embedder import embed_texts
+
+    cases = load_golden()
+    if args.limit:
+        cases = cases[: args.limit]
+    modes = ["vector", "rerank"] if args.mode == "both" else [args.mode]
+
+    print(f"黄金集 {len(cases)} 条 × 模式 {modes}（k={list(K_LIST)}，rerank 召回 {RECALL_K}）")
+    qvecs = embed_texts([c["query"] for c in cases])  # 全量批量 embed 一次，两管线复用
+
+    rows_by_mode: dict[str, list[dict]] = {}
+    summaries: dict[str, dict] = {}
+    for mode in modes:
+        t0 = time.time()
+        rows_by_mode[mode] = run_mode(mode, cases, qvecs, K_LIST)
+        summaries[mode] = summarize(rows_by_mode[mode], K_LIST)
+        print_summary(mode, summaries[mode], K_LIST)
+        print(f"  [{mode}] 耗时 {time.time() - t0:.1f}s")
+
+    if not args.no_save:
+        path = save_archive(rows_by_mode, summaries, args.tag)
+        print(f"\n存档: {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
