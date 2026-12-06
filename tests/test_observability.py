@@ -3,6 +3,7 @@
 Redis 计数跨测试累积——涉计数的用例先清 stats:* / usage:* 键；
 RAG 内部全 mock（不消耗真实额度）。
 批次四：stats 扩为六项（+cache_hits / +injection_flagged），精确字典断言同步。
+批次六：stats 扩为七项（+hybrid_degraded，混合召回全文通道降级计数）。
 """
 import json
 import logging
@@ -26,7 +27,8 @@ CTX = [{"heading_path": "依赖注入", "content": "FastAPI 依赖注入系统",
 USAGE_MD = {"input_tokens": 120, "output_tokens": 45, "total_tokens": 165}
 
 _STATS_ZERO = {"requests": 0, "degraded": 0, "empty_retrieval": 0,
-               "rate_limited": 0, "cache_hits": 0, "injection_flagged": 0}
+               "rate_limited": 0, "cache_hits": 0, "injection_flagged": 0,
+               "hybrid_degraded": 0}
 
 
 def _flush_prefixes(*prefixes):
@@ -88,6 +90,7 @@ def _degraded_ask():
 def _empty_ask():
     """打一发空检索的 /api/ask（不调 LLM）。"""
     with patch("storage.embedder.embed_texts") as m_embed, \
+         patch("dashscope.Generation.call") as m_llm, \
          patch("retrieval.searcher.search_with_rerank") as m_search:
         m_embed.return_value = [[0.1] * 1024]
         m_search.return_value = []
@@ -214,20 +217,22 @@ class TestUsageAccounting:
 
 class TestStats:
     def test_counters_reconcile_with_requests(self):
-        """连续请求后计数逐项对上：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记"""
+        """连续请求后计数逐项对上：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记 / 混合降级"""
         _flush_prefixes("stats:", "ratelimit:", "resp:")
         _json_ask()
         _json_ask()
         assert usage.get_stats() == {"requests": 2, "degraded": 0,
                                      "empty_retrieval": 0, "rate_limited": 0,
-                                     "cache_hits": 0, "injection_flagged": 0}
+                                     "cache_hits": 0, "injection_flagged": 0,
+                                     "hybrid_degraded": 0}
 
         resp = _degraded_ask()                              # 降级计数（重试 1 次后仍失败）
         assert resp.json()["status"] == "degraded"
         _empty_ask()                                        # 检空计数
         assert usage.get_stats() == {"requests": 4, "degraded": 1,
                                      "empty_retrieval": 1, "rate_limited": 0,
-                                     "cache_hits": 0, "injection_flagged": 0}
+                                     "cache_hits": 0, "injection_flagged": 0,
+                                     "hybrid_degraded": 0}
 
         monkey_limits = pytest.MonkeyPatch()
         monkey_limits.setattr(settings, "RATE_LIMIT_ASK_ANON", 1)
@@ -239,13 +244,15 @@ class TestStats:
             monkey_limits.undo()
         assert usage.get_stats() == {"requests": 6, "degraded": 1,
                                      "empty_retrieval": 1, "rate_limited": 1,
-                                     "cache_hits": 0, "injection_flagged": 0}
+                                     "cache_hits": 0, "injection_flagged": 0,
+                                     "hybrid_degraded": 0}
 
     def test_stats_endpoint_shape(self):
-        """GET /api/stats：六项计数、整数类型"""
+        """GET /api/stats：七项计数、整数类型（批次六 +hybrid_degraded）"""
         body = client.get("/api/stats").json()
         assert set(body) == {"requests", "degraded", "empty_retrieval",
-                             "rate_limited", "cache_hits", "injection_flagged"}
+                             "rate_limited", "cache_hits", "injection_flagged",
+                             "hybrid_degraded"}
         assert all(isinstance(v, int) for v in body.values())
 
 

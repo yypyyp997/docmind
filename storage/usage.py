@@ -5,8 +5,8 @@
   会话/密钥维度键空间无界 → 每次写入刷新 TTL（settings.USAGE_*_TTL_SECONDS），
   活跃即续期、冷数据自然过期；全局维度单键 → 无 TTL（Redis 重启清零——
   记账是可观测层不是财务账本，不承诺持久）
-- 计数（前缀 stats:）：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记
-  （无 TTL，重启清零）
+- 计数（前缀 stats:）：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记 /
+  混合降级（批次六，无 TTL，重启清零）
 
 降级契约：Redis 不可用 → 写入静默跳过、读取返回零值——可观测层绝不影响业务。
 """
@@ -15,13 +15,15 @@ import redis
 from config.settings import settings
 from storage.cache import _get_client, incr_by
 
-# stats 计数键（写入方 = api 层，读取方 = get_stats；常量唯一来源在此）
+# stats 计数键（写入方 = api 层 + retrieval 层自报（hybrid 降级），读取方 = get_stats；
+# 常量唯一来源在此）
 STATS_REQUESTS = "stats:requests"
 STATS_DEGRADED = "stats:degraded"
 STATS_EMPTY_RETRIEVAL = "stats:empty_retrieval"
 STATS_RATE_LIMITED = "stats:rate_limited"
 STATS_CACHE_HITS = "stats:cache_hits"                 # 批次四：响应缓存命中次数
 STATS_INJECTION_FLAGGED = "stats:injection_flagged"   # 批次四：检索内容标记出疑似指令的请求数
+STATS_HYBRID_DEGRADED = "stats:hybrid_degraded"       # 批次六：混合召回全文通道降级次数
 
 _STAT_NAMES = {
     "requests": STATS_REQUESTS,
@@ -30,6 +32,7 @@ _STAT_NAMES = {
     "rate_limited": STATS_RATE_LIMITED,
     "cache_hits": STATS_CACHE_HITS,
     "injection_flagged": STATS_INJECTION_FLAGGED,
+    "hybrid_degraded": STATS_HYBRID_DEGRADED,
 }
 
 _ZERO_SNAPSHOT = {"requests": 0, "input_tokens": 0, "output_tokens": 0}
@@ -72,8 +75,18 @@ def get_usage(*, session_id: str | None = None, key_id: str = "anon") -> dict:
 
 
 def get_stats() -> dict:
-    """运行计数快照：与 api 层 incr_counter 的写入键一一对应。"""
+    """运行计数快照：与 api/retrieval 层的计数写入键一一对应。"""
     return {name: _stat(key) for name, key in _STAT_NAMES.items()}
+
+
+def incr_hybrid_degraded() -> None:
+    """混合召回全文通道降级计数（批次六）。
+
+    写入方是 retrieval 层（search_with_rerank）而非 api 层——降级事实在召回层
+    产生，api 层拿不到标记；对标 save_document 内部 bump_kb_version 的
+    「事实产生层自报计数」先例。Redis 不可用静默（incr_by 降级契约）。
+    """
+    incr_by(STATS_HYBRID_DEGRADED, 1)
 
 
 def _snapshot(base: str) -> dict:

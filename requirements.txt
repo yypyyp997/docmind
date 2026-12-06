@@ -13,6 +13,7 @@ python-dotenv
 pypdf
 python-docx
 dashscope>=2.0            # 千问系模型 SDK
+jieba                     # 批次六：中文分词（应用层——PG 不装分词扩展，tsvector('simple') 配套）
 redis>=8.1               # Phase 5
 mcp<2                     # Phase 7（2.x FastMCP 改名不兼容，钉 1.x）
 # 测试（PIL/pillow 仅 video_parser 测试用，可选：pip install pillow）

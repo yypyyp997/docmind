@@ -18,11 +18,17 @@
 （cache.bump_kb_version）——响应缓存键携带版本号，版本一变旧条目失联。
 哈希相同跳过（增量同步）不改内容，不递增版本。bump 失败静默：
 Redis 故障期间缓存读写一起降级，不存在"没失效但还在服务"的窗口。
+
+全文检索向量（批次六）：入库时用应用层 jieba 分词写 tsv 列
+（to_tsvector('simple', 分词拼接文本)，GIN 索引见 db.init_tables）。
+已知运维约束：历史文档的 tsv 为空（增量哈希跳过不回填）——schema 变更后
+必须跑一次全量重建（scripts/ingest_docs.py --rebuild --yes，唯一入库通道）。
 """
 import json
 from storage.embedder import embed_texts
 from storage.cache import bump_kb_version
 from storage.db import get_connection, init_tables
+from storage.fulltext import to_tsvector_text
 from utils.exceptions import StorageError
 import hashlib
 
@@ -39,7 +45,7 @@ def get_stored_hash(doc_name: str) -> str | None:
     return row[0] if row else None
 
 def save_document(doc_name: str, chunks: list, content_hash: str | None = None) -> int:
-    """保存文档 + 全部 Chunk + 向量化（单事务原子化 + 并发安全）。
+    """保存文档 + 全部 Chunk + 向量化 + 全文向量（单事务原子化 + 并发安全）。
 
     流程：入库前先批量向量化（API 失败则整体失败，不产生半截数据——
     向量化在事务外完成，事务内只做纯数据库操作）。
@@ -72,12 +78,15 @@ def save_document(doc_name: str, chunks: list, content_hash: str | None = None) 
             for c, vec in zip(chunks, vectors):
                 cur.execute(
                     """INSERT INTO chunks
-                       (doc_id, chunk_index, heading_path, content, page, extra, embedding)
-                       VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::vector)""",
+                       (doc_id, chunk_index, heading_path, content, page, extra, embedding, tsv)
+                       VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::vector,
+                               to_tsvector('simple', %s))""",
                     (doc_id, c.chunk_index, c.heading_path,
                      c.content, c.page,
                      json.dumps(c.extra, ensure_ascii=False),
-                     str(vec)),          # pgvector 接受 "[0.1,2.3,...]" 字符串字面量
+                     str(vec),                    # pgvector 接受 "[0.1,2.3,...]" 字符串字面量
+                     to_tsvector_text(c.content), # 批次六：应用层分词 → tsvector（simple 按空格切）
+                    ),
                 )
         conn.commit()
     bump_kb_version()          # 批次四：提交成功才失效——失败静默（Redis 降级契约）

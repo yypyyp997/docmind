@@ -1,7 +1,14 @@
-"""检索层：语义检索入口（查询向量化 → pgvector 余弦距离 → top-k）。
+"""检索层：语义检索入口 + 混合召回编排（批次六）。
 
 metadata filter 顺路支持：doc_name 参数可按文档过滤（企业 RAG 标准能力）。
-检索返回带 distance（越小越相似），调用方自己决定取多少。
+检索返回带 distance（越小越相似），调用方自己决定取多少；
+批次六起每条结果附 chunk_id（数据库主键——RRF 融合按 chunk 去重的稳定键）。
+
+两阶段检索（批次六改造第一阶段，第二阶段契约不变）：
+- 召回：HYBRID_ENABLED 开 → 向量 + 全文 → RRF 融合（hybrid_recall）；
+        关 → 纯向量（批次五前行为，kill switch 回退路径）；
+        全文通道异常 → 降级纯向量 + hybrid_degraded 计数（对标"降级默认放行"）
+- 精排：rerank 交叉编码器逐对细算（失败降级返回召回序，检索不因精排挂而失败）
 """
 
 from storage.db import get_connection
@@ -14,7 +21,8 @@ def search(query: str, top_k: int = 5, doc_name: str | None = None,
     :param query: 自然语言查询
     :param top_k: 返回条数
     :param doc_name: 可选，只在该文档内检索（metadata filter）
-    :return: 字典列表，含 heading_path/content/page/doc_name/distance
+    :param query_vector: 可选，外部传入查询向量（评估 harness 复用 embedding）
+    :return: 字典列表，含 chunk_id/heading_path/content/page/doc_name/distance
     :raises EmbeddingError: 查询向量化失败
     """
     if not query or not query.strip():
@@ -22,8 +30,7 @@ def search(query: str, top_k: int = 5, doc_name: str | None = None,
 
     qvec = query_vector if query_vector is not None else embed_texts([query.strip()])[0]
 
-    # 查询向量出现两次（WHERE 前缀判断占位不需要，ORDER BY 和 SELECT 各一次）
-    sql = """SELECT c.heading_path, c.content, c.page, d.doc_name,
+    sql = """SELECT c.id, c.heading_path, c.content, c.page, d.doc_name,
                     c.embedding <=> %s::vector AS distance
              FROM chunks c
              JOIN documents d ON c.doc_id = d.id"""
@@ -43,11 +50,12 @@ def search(query: str, top_k: int = 5, doc_name: str | None = None,
 
     return [
         {
-            "heading_path": r[0],
-            "content": r[1],
-            "page": r[2],
-            "doc_name": r[3],
-            "distance": float(r[4]),
+            "chunk_id": r[0],
+            "heading_path": r[1],
+            "content": r[2],
+            "page": r[3],
+            "doc_name": r[4],
+            "distance": float(r[5]),
         }
         for r in rows
     ]
@@ -55,15 +63,39 @@ def search(query: str, top_k: int = 5, doc_name: str | None = None,
 def search_with_rerank(query: str, recall_k: int = 20, top_n: int = 3,
                        doc_name: str | None = None,
                        query_vector: list[float] | None = None) -> list[dict]:
-    """两阶段检索：先召回 recall_k 条，再精排取 top_n。
+    """两阶段检索：第一阶段混合召回（可开关、可降级），第二阶段精排不变。
 
-    reranker 在函数体内 import（避免 searcher↔reranker 循环导入风险）。
-    精排失败时降级返回召回结果（不因精排挂而丢掉整个检索）。
+    - HYBRID_ENABLED=True：召回 = RRF(向量 recall_k, 全文 FULLTEXT_K)
+      → 融合池 = 向量∪全文并集（RRF 序，不截断——向量中段金块必须全量进精排，
+      gs-040 实测教训：基线精排正是从向量 top20 中段捞回第 1 名）
+    - HYBRID_ENABLED=False：召回 = 纯向量（kill switch 回退路径）
+    - 全文通道异常：降级纯向量 + hybrid_degraded 计数（retrieval 层自报——
+      降级事实在召回层产生，对标 save_document 内部 bump_kb_version 的先例）
+    :raises EmbeddingError: 查询向量化失败
     """
-    recall = search(query, top_k=recall_k, doc_name=doc_name, query_vector=query_vector)
+    from config.settings import settings
+    from retrieval.hybrid import hybrid_recall
+
+    if settings.HYBRID_ENABLED:
+        # 融合池不截断（并集）：gs-040 实测教训——黄金 chunk 在向量 rank 13–17，
+        # 基线精排正是从 top20 里把它捞到第 1；融合池按 recall_k 截断会被全文
+        # 注入候选挤出，精排永远见不到它（实测 1->8）。代价：精排输入
+        # recall_k -> <= recall_k+FULLTEXT_K 条（62 题实测 15.9s，约 +40%）
+        recall, degraded = hybrid_recall(
+            query, query_vector=query_vector, vector_k=recall_k,
+            fulltext_k=settings.FULLTEXT_K,
+            fuse_k=recall_k + settings.FULLTEXT_K, doc_name=doc_name,
+        )
+        if degraded:
+            from storage.usage import incr_hybrid_degraded
+            incr_hybrid_degraded()
+    else:
+        recall = search(query, top_k=recall_k, doc_name=doc_name,
+                        query_vector=query_vector)
+
     from retrieval.reranker import rerank
     try:
         return rerank(query, recall, top_n=top_n)
     except Exception:
-        # 降级：精排失败返回召回结果的前 top_n（向量序），检索不因精排挂而失败
+        # 降级：精排失败返回召回结果的前 top_n（召回序），检索不因精排挂而失败
         return recall[:top_n]
