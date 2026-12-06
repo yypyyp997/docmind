@@ -44,6 +44,10 @@ class Settings(BaseSettings):
     SEARCH_TOP_K: int = 3
     RECALL_K: int = 20
 
+    # ---- 混合检索（批次六：向量 + PG 全文 RRF）----
+    HYBRID_ENABLED: bool = True             # 混合召回总开关（kill switch：怀疑全文通道拖累即关，回纯向量）
+    FULLTEXT_K: int = Field(10, ge=1)       # 全文通道召回宽度（RRF 融合池另一半）
+
     # ---- 多轮对话（分层记忆装配参数）----
     CHAT_RECENT_TURNS: int = 2  # 短窗轮数：最近 N 轮原文无条件进提示词
     CHAT_RECALL_TOP_K: int = 4  # 更早历史的语义召回条数

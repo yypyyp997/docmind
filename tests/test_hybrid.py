@@ -1,0 +1,214 @@
+"""批次六：混合召回测试——RRF 融合 / 分词 / 降级契约 / 开关。
+
+分层 mock：hybrid_recall 依赖的 search 与 fulltext_search 全部 monkeypatch
+（不连库、不调 embedding/LLM）；settings 开关用 monkeypatch.setattr 即还原。
+jieba 是 storage.fulltext 的模块级依赖——跑本文件前需 pip install jieba。
+"""
+import pytest
+
+from config.settings import settings
+from retrieval.hybrid import hybrid_recall, rrf_fuse
+from storage.fulltext import STOPWORDS, tokenize, to_tsvector_text
+
+
+def V(cid: str, **kw) -> dict:
+    """向量通道假结果（与 searcher.search 返回同构）。"""
+    return {"chunk_id": cid, "doc_name": "d.md", "content": f"内容{cid}",
+            "heading_path": "", "page": None, "distance": 0.1, **kw}
+
+
+def F(cid: str, **kw) -> dict:
+    """全文通道假结果（与 fulltext_search 返回同构）。"""
+    return {"chunk_id": cid, "doc_name": "d.md", "content": f"内容{cid}",
+            "heading_path": "", "page": None, "fulltext_score": 0.5, **kw}
+
+
+def _patch_channels(monkeypatch, vec: list[dict], ft: list[dict]) -> None:
+    """把 hybrid_recall 的两路依赖替换为假通道（调用时 lazy import → patch 模块属性生效）。"""
+    from retrieval import searcher
+    from storage import fulltext
+    monkeypatch.setattr(searcher, "search", lambda *a, **kw: list(vec))
+    monkeypatch.setattr(fulltext, "fulltext_search", lambda *a, **kw: list(ft))
+
+
+# ---------- rrf_fuse（纯函数）----------
+
+def test_rrf_single_channel_preserves_order():
+    assert rrf_fuse([["a", "b", "c"]]) == ["a", "b", "c"]
+
+
+def test_rrf_two_channels_intersection_ranks_first():
+    # a 只在路1排名1；b 在路1排名2 + 路2排名1（两路都召回）→ b 融合分更高
+    assert rrf_fuse([["a", "b"], ["b", "c"]])[0] == "b"
+
+
+def test_rrf_two_channels_union_contains_all():
+    out = rrf_fuse([["a", "b"], ["c", "d"]])
+    assert sorted(out) == ["a", "b", "c", "d"]
+
+
+def test_rrf_shared_candidate_beats_any_single_channel_top():
+    out = rrf_fuse([["a", "x", "y"], ["b", "x", "z"]])
+    assert out.index("x") < out.index("a")
+    assert out.index("x") < out.index("b")
+
+
+def test_rrf_empty_rankings():
+    assert rrf_fuse([]) == []
+    assert rrf_fuse([[], []]) == []
+
+
+# ---------- tokenize / to_tsvector_text ----------
+
+def test_tokenize_mixed_query_produces_valid_tokens():
+    tokens = tokenize("FastAPI 依赖注入系统怎么使用")
+    assert tokens, "中英混合查询应产出 token"
+    assert all(len(t) >= 2 for t in tokens), "单字符必须被过滤"
+    assert all(t not in STOPWORDS for t in tokens), "停用词必须被过滤"
+    assert any("fastapi" in t.lower() for t in tokens), "英文术语保留"
+
+
+def test_tokenize_pure_stopwords_returns_empty():
+    # 全停用词/单字符 → 空：hybrid_recall 据此静默跳过全文通道（非降级）。
+    # 用例输入只用「怎么」：无论 jieba 切成「怎么」还是「怎」+「么」，
+    # 两条路径（停用词 / 长度过滤）都指向空集，不依赖具体分词结果
+    assert tokenize("怎么") == []
+
+
+def test_tokenize_empty_input():
+    assert tokenize("") == []
+    assert tokenize("   ") == []
+
+
+def test_to_tsvector_text_is_space_joined():
+    text = to_tsvector_text("依赖注入是什么")
+    assert isinstance(text, str)
+    assert text == " ".join(tokenize("依赖注入是什么"))
+
+
+# ---------- hybrid_recall（两路 mock）----------
+
+def test_hybrid_fuses_and_marks_sources(monkeypatch):
+    _patch_channels(monkeypatch, [V("c1"), V("c2"), V("c3")], [F("c2"), F("c9")])
+    out, degraded = hybrid_recall("OAuth2 配置", vector_k=3, fulltext_k=2, fuse_k=3)
+    assert degraded is False
+    assert out[0]["chunk_id"] == "c2"                    # 两路都召回 → RRF 最前
+    assert out[0]["fuse_sources"] == "vf"
+    assert any(r["chunk_id"] == "c9" and r["fuse_sources"] == "f" for r in out)
+    assert all("vector_rank" in r and "fulltext_rank" in r for r in out)
+
+
+def test_hybrid_falls_back_when_fulltext_raises(monkeypatch):
+    from storage import fulltext
+
+    def boom(*a, **kw):
+        raise RuntimeError("pg down")
+    _patch_channels(monkeypatch, [V("c1"), V("c2")], [])
+    monkeypatch.setattr(fulltext, "fulltext_search", boom)
+    out, degraded = hybrid_recall("任意查询")
+    assert degraded is True
+    assert [r["chunk_id"] for r in out] == ["c1", "c2"]  # 纯向量原序，不阻断
+    assert all(r["fuse_sources"] == "v" for r in out)
+
+
+def test_hybrid_skips_fulltext_when_no_tokens(monkeypatch):
+    from storage import fulltext
+
+    called: list[int] = []
+    _patch_channels(monkeypatch, [V("c1")], [])
+    monkeypatch.setattr(fulltext, "fulltext_search", lambda *a, **kw: called.append(1))
+    out, degraded = hybrid_recall("怎么")                 # 全停用词 → 无有效 token
+    assert degraded is False                              # 静默跳过，不算降级
+    assert called == []
+    assert [r["chunk_id"] for r in out] == ["c1"]
+
+
+def test_hybrid_degrades_when_fulltext_module_unavailable(monkeypatch):
+    """分词模块缺失（部署漏装 jieba）也算全文通道失联 → 降级不阻断。"""
+    import sys
+
+    from storage import usage
+
+    incr_calls: list[int] = []
+    monkeypatch.setattr("retrieval.searcher.search", lambda *a, **kw: [V("c1")])
+    monkeypatch.setitem(sys.modules, "storage.fulltext", None)   # 导入即 ImportError
+    monkeypatch.setattr(usage, "incr_hybrid_degraded", lambda: incr_calls.append(1))
+    out, degraded = hybrid_recall("查询")
+    assert degraded is True
+    assert [r["chunk_id"] for r in out] == ["c1"]
+    assert all(r["fuse_sources"] == "v" for r in out)
+
+
+def test_hybrid_merges_fields_for_dual_hit(monkeypatch):
+    vec = [{"chunk_id": "c1", "doc_name": "d.md", "content": "x", "heading_path": "",
+            "page": None, "distance": 0.3}]
+    ft = [{"chunk_id": "c1", "doc_name": "d.md", "content": "x", "heading_path": "",
+           "page": None, "fulltext_score": 0.7}]
+    _patch_channels(monkeypatch, vec, ft)
+    out, _ = hybrid_recall("任意", vector_k=1, fulltext_k=1, fuse_k=1)
+    assert out[0]["distance"] == 0.3                      # 向量字段保留
+    assert out[0]["fulltext_score"] == 0.7                # 全文字段并入
+
+
+def test_hybrid_fuse_k_truncates_pool(monkeypatch):
+    vec = [V(f"c{i}") for i in range(5)]
+    _patch_channels(monkeypatch, vec, [])
+    out, degraded = hybrid_recall("任意", vector_k=5, fulltext_k=0, fuse_k=3)
+    assert degraded is False
+    assert len(out) == 3                                  # 融合池截断到 fuse_k
+
+
+# ---------- search_with_rerank（开关 + 降级计数）----------
+
+def test_switch_off_uses_vector_only(monkeypatch):
+    from retrieval import searcher
+
+    calls: dict[str, int] = {}
+
+    def fake_search(*a, **kw):
+        calls["search"] = calls.get("search", 0) + 1
+        return [V("c1")]
+    monkeypatch.setattr(searcher, "search", fake_search)
+    monkeypatch.setattr(settings, "HYBRID_ENABLED", False)
+    monkeypatch.setattr("retrieval.reranker.rerank", lambda q, docs, top_n=3: docs[:top_n])
+    out = searcher.search_with_rerank("查询", recall_k=5, top_n=1)
+    assert calls["search"] == 1
+    assert out[0]["chunk_id"] == "c1"
+
+
+def test_degraded_recall_increments_counter(monkeypatch):
+    from retrieval import searcher
+    from storage import usage
+
+    incr_calls: list[int] = []
+    monkeypatch.setattr(searcher, "search", lambda *a, **kw: [V("c1")])
+    monkeypatch.setattr("storage.fulltext.fulltext_search",
+                        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("down")))
+    monkeypatch.setattr(usage, "incr_hybrid_degraded", lambda: incr_calls.append(1))
+    monkeypatch.setattr(settings, "HYBRID_ENABLED", True)
+    monkeypatch.setattr("retrieval.reranker.rerank", lambda q, docs, top_n=3: docs[:top_n])
+    out = searcher.search_with_rerank("查询", recall_k=5, top_n=1)
+    assert incr_calls == [1]                              # 降级自报计数
+    assert out[0]["chunk_id"] == "c1"
+
+
+def test_rerank_pool_keeps_full_vector_recall(monkeypatch):
+    """回归守卫（gs-040 实测教训）：精排输入 = 向量∪全文并集（不截断）。
+
+    黄金 chunk 可能在向量通道中段（gs-040：rank 13–17，基线精排从 top20
+    捞回第 1）——融合池按 recall_k 截断会被全文候选挤出，精排永远见不到它。
+    """
+    from retrieval import searcher
+
+    captured: dict = {}
+
+    def fake_hybrid(query, **kw):
+        captured.update(kw)
+        return [V("c1")], False
+    monkeypatch.setattr("retrieval.hybrid.hybrid_recall", fake_hybrid)
+    monkeypatch.setattr("retrieval.reranker.rerank", lambda q, docs, top_n=3: docs[:top_n])
+    monkeypatch.setattr(settings, "HYBRID_ENABLED", True)
+    searcher.search_with_rerank("查询", recall_k=20, top_n=3)
+    assert captured["vector_k"] == 20
+    assert captured["fulltext_k"] == settings.FULLTEXT_K
+    assert captured["fuse_k"] == 20 + settings.FULLTEXT_K   # 并集 = 不丢向量中段

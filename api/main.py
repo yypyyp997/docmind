@@ -441,8 +441,7 @@ def api_usage(session_id: str = "", x_api_key: str = Header(default="")):
 
 @app.get("/api/stats", dependencies=[Depends(verify_api_key)])
 def api_stats():
-    """运行状态：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记 计数。
-
+    """运行状态：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记 / 混合降级 计数。
     requests 含本次查询自身；计数器无 TTL，Redis 重启清零。
     """
     from storage.usage import get_stats
