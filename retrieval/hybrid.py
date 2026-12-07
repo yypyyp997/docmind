@@ -8,6 +8,9 @@ RRF（Reciprocal Rank Fusion，k=60）是业界默认融合公式（Elasticsearc
 
 融合键 = chunk_id（数据库主键，稳定唯一）；融合结果附 vector_rank / fulltext_rank /
 fuse_sources 诊断字段，评估与排障可见哪一路贡献了结果。
+
+merge_contexts（批次七）：多轮检索结果的合并原语——补救回路两轮都各自精排过，
+合并即取两轮中的较优者，不再额外调 rerank。
 """
 from __future__ import annotations
 
@@ -26,6 +29,29 @@ def rrf_fuse(rankings: list[list[str]], k: int = RRF_K) -> list[str]:
         for rank, key in enumerate(ranking, 1):
             scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank)
     return sorted(scores, key=scores.get, reverse=True)
+
+
+def merge_contexts(first: list[dict], second: list[dict], top_k: int) -> list[dict]:
+    """两轮检索结果合并（纯函数）：按 chunk 去重、rerank_score 取优、截断 top_k。
+
+    批次七补救回路用：第一轮（弱检索）与改写后的第二轮结果合并——最终上下文
+    尺寸不变（top_k），构成 = 两轮中的较优者。
+    - 去重键 = chunk_id（批次六起的数据库主键）；缺失时回退 content 文本
+      （测试夹具/降级路径的兼容形态）
+    - 分数缺失（精排降级路径无 rerank_score）按最低分处理：有分数者优先；
+      同分保持先见顺序（第一轮结果在前——sorted 稳定性）
+    """
+    best: dict[str, dict] = {}
+    for results in (first, second):
+        for r in results:
+            cid = r.get("chunk_id")
+            key = f"id:{cid}" if cid is not None else f"c:{r.get('content')!r}"
+            score = r.get("rerank_score")
+            score = float(score) if isinstance(score, (int, float)) else -1.0
+            if key not in best or score > best[key]["_score"]:
+                best[key] = {**r, "_score": score}
+    ordered = sorted(best.values(), key=lambda d: d["_score"], reverse=True)
+    return [{k: v for k, v in d.items() if k != "_score"} for d in ordered[:top_k]]
 
 
 def hybrid_recall(

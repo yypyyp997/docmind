@@ -28,16 +28,18 @@ def _flush_ratelimit_keys():
 def _ask(headers=None):
     """打一发 /api/ask（内部全 mock，只让限流依赖真实生效）。"""
     with patch("storage.embedder.embed_texts") as mock_embed, \
-         patch("dashscope.Generation.call") as mock_llm, \
+         patch("dashscope.MultiModalConversation.call") as mock_llm, \
          patch("retrieval.searcher.search_with_rerank") as mock_search:
         mock_embed.return_value = [[0.1] * 1024]
         mock_search.return_value = [
             {"heading_path": "依赖注入", "content": "FastAPI 依赖注入系统", "page": None,
              "doc_name": "features.md", "distance": 0.2}
         ]
-        resp = MagicMock(status_code=200)
-        resp.output.text = "依赖注入是 FastAPI 核心机制 [1]。"
-        mock_llm.return_value = resp
+        mock_llm.return_value = MagicMock(
+            status_code=200,
+            output=MagicMock(choices=[MagicMock(
+                message=MagicMock(content=[{"text": "依赖注入是 FastAPI 核心机制 [1]。"}]))]),
+        )
         return client.post("/api/ask", json={"question": "依赖注入是什么？"},
                            headers=headers or {})
 

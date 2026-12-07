@@ -5,6 +5,9 @@
 - 弱标注：部分判定关键词在该文档中缺失（判定按"任一关键词命中"计，弱标注可用但应修正）
 - docx/pdf 走真实解析链路取文本（与检索命中的 content 同源，标注验证不失真）
 
+批次七：DIFFS 增补 coreference（多轮指代追问，端到端口径 agentic_eval 的切片；
+检索层 golden_eval 跳过带 history 的用例，62 条基线保持可比）。
+
 用法：python evaluation/validate_golden.py
 """
 from __future__ import annotations
@@ -22,7 +25,7 @@ GOLDEN_PATH = ROOT / "evaluation" / "golden_set.jsonl"
 
 DOMAINS = {"internal", "fastapi", "langchain", "mcp", "docker", "pgvector"}
 LANGS = {"cn", "en"}
-DIFFS = {"literal", "synonym", "cross"}
+DIFFS = {"literal", "synonym", "cross", "coreference"}  # coreference：多轮指代追问（批次七）
 REQUIRED_FIELDS = ("id", "query", "relevant_doc_names", "keywords", "domain", "lang_target", "difficulty")
 
 

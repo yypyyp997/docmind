@@ -1,6 +1,7 @@
 """检索评估 harness（批次五）：黄金集驱动的检索层评估——评估先行，当批次六的尺子。
 
-黄金集：evaluation/golden_set.jsonl（62 条，标注经 validate_golden.py 机器验证）
+黄金集：evaluation/golden_set.jsonl（批次七起含多轮用例，本 harness 自动跳过——
+固定查询口径（62 条）保持跨批次可比；多轮用例走 agentic_eval 的端到端口径）
 指标（doc 级判定：结果 chunk 的 doc_name 落在标注相关文档集合内即命中）：
 - recall@k:  top-k 覆盖的相关文档比例（多相关文档按比例计分）
 - MRR:       第一个相关文档排名（1 起）的倒数，全序计算
@@ -75,6 +76,12 @@ def load_golden() -> list[dict]:
     ]
     if not cases:
         raise SystemExit(f"黄金集为空: {GOLDEN_PATH}")
+    # 多轮用例（批次七起，带 history）是端到端口径的题，检索层口径的题面必须是
+    # 固定查询——跳过以保持 62 条基线的跨批次可比性（批次七 before/after 对照依赖）
+    multi = [c["id"] for c in cases if c.get("history")]
+    if multi:
+        print(f"跳过多轮用例 {len(multi)} 条（检索层口径固定查询，多轮走 agentic_eval）")
+        cases = [c for c in cases if not c.get("history")]
     return cases
 
 

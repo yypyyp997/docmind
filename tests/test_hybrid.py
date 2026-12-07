@@ -1,4 +1,5 @@
 """批次六：混合召回测试——RRF 融合 / 分词 / 降级契约 / 开关。
+批次七：merge_contexts——两轮检索结果合并（补救回环的结果层合并原语）。
 
 分层 mock：hybrid_recall 依赖的 search 与 fulltext_search 全部 monkeypatch
 （不连库、不调 embedding/LLM）；settings 开关用 monkeypatch.setattr 即还原。
@@ -7,7 +8,7 @@ jieba 是 storage.fulltext 的模块级依赖——跑本文件前需 pip instal
 import pytest
 
 from config.settings import settings
-from retrieval.hybrid import hybrid_recall, rrf_fuse
+from retrieval.hybrid import hybrid_recall, merge_contexts, rrf_fuse
 from storage.fulltext import STOPWORDS, tokenize, to_tsvector_text
 
 
@@ -56,6 +57,47 @@ def test_rrf_shared_candidate_beats_any_single_channel_top():
 def test_rrf_empty_rankings():
     assert rrf_fuse([]) == []
     assert rrf_fuse([[], []]) == []
+
+
+# ---------- merge_contexts（批次七：两轮检索结果合并）----------
+
+def test_merge_dedupes_by_chunk_id_prefers_higher_score():
+    a = [V("c1", rerank_score=0.2), V("c2", rerank_score=0.8)]
+    b = [V("c1", rerank_score=0.9), V("c3", rerank_score=0.5)]
+    out = merge_contexts(a, b, top_k=3)
+    assert [r["chunk_id"] for r in out] == ["c1", "c2", "c3"]   # 同 chunk 去重
+    assert out[0]["rerank_score"] == 0.9                        # 取两轮较优者
+
+
+def test_merge_truncates_to_top_k_by_score():
+    a = [V("c1", rerank_score=0.1)]
+    b = [V(f"c{i}", rerank_score=0.4 + i / 10) for i in range(2, 6)]
+    out = merge_contexts(a, b, top_k=3)
+    assert [r["chunk_id"] for r in out] == ["c5", "c4", "c3"]   # 分数降序截断
+
+
+def test_merge_missing_score_ranks_last():
+    a = [V("c1")]                                               # 精排降级：无分数
+    b = [V("c2", rerank_score=0.6)]
+    out = merge_contexts(a, b, top_k=2)
+    assert [r["chunk_id"] for r in out] == ["c2", "c1"]         # 缺分按 -1 → 排后
+
+
+def test_merge_ties_keep_first_seen_order():
+    a = [V("c1", rerank_score=0.5), V("c2", rerank_score=0.5)]
+    b = [V("c1", rerank_score=0.5)]
+    out = merge_contexts(a, b, top_k=2)
+    assert [r["chunk_id"] for r in out] == ["c1", "c2"]         # 同分保持先见序
+
+
+def test_merge_fallback_key_by_content_when_no_chunk_id():
+    """无 chunk_id（测试夹具/降级形态）→ 回退 content 键去重。"""
+    a = [{"doc_name": "d.md", "content": "同一段内容", "heading_path": "", "page": None}]
+    b = [{"doc_name": "d.md", "content": "同一段内容", "heading_path": "", "page": None,
+          "rerank_score": 0.7}]
+    out = merge_contexts(a, b, top_k=2)
+    assert len(out) == 1
+    assert out[0]["rerank_score"] == 0.7
 
 
 # ---------- tokenize / to_tsvector_text ----------
