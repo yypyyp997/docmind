@@ -3,6 +3,10 @@
 这是 RAGAS faithfulness 指标的简化实现（整体判定而非逐断言拆解）。
 配合 9.22 的反幻觉行为契约使用：契约保证"格式上的不编造"，
 faithfulness 量化"语义上的支持度"。
+批次七：judge 模型改为 settings.QA_MODEL（与生成同主力，可配置），调用走
+multimodal-generation 端点（现役 qwen 3.6/3.7/3.8 代唯一可达端点，文本端点报
+url error）并关闭思考（judge 是判定任务，思维链只烧 token）——
+qwen-turbo 下线事故后模型名一律走配置，不再写死。
 """
 import json
 import dashscope
@@ -35,14 +39,18 @@ def judge_faithfulness(question: str, context: str, answer: str) -> dict:
         question=question, context=context[:3000], answer=answer[:2000]
     )
     try:
-        resp = dashscope.Generation.call(
-            model="qwen-max",
-            prompt=prompt,
+        resp = dashscope.MultiModalConversation.call(
+            model=settings.QA_MODEL,
+            messages=[{"role": "user", "content": [{"text": prompt}]}],
             api_key=api_key,
+            enable_thinking=False,
         )
         if resp.status_code != 200:
             return {"faithful": None, "error": f"API {resp.code}: {resp.message}"}
-        text = resp.output.text.strip()
+        text = "".join(
+            i.get("text", "") for i in resp.output.choices[0].message.content
+            if isinstance(i, dict)
+        ).strip()
         # 提取 JSON（LLM 可能在前后加说明文字，找第一个 { 到最后一个 }）
         start, end = text.find("{"), text.rfind("}") + 1
         parsed = json.loads(text[start:end])

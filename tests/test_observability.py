@@ -4,6 +4,8 @@ Redis 计数跨测试累积——涉计数的用例先清 stats:* / usage:* 键�
 RAG 内部全 mock（不消耗真实额度）。
 批次四：stats 扩为六项（+cache_hits / +injection_flagged），精确字典断言同步。
 批次六：stats 扩为七项（+hybrid_degraded，混合召回全文通道降级计数）。
+批次七：stats 扩为九项（+rewrites / +weak_retrieval，查询理解计数；mock 路径
+单轮直通不触发，两键恒零——计数联动在 api 层，应用序列见 _APPLY_API.md）。
 """
 import json
 import logging
@@ -28,7 +30,7 @@ USAGE_MD = {"input_tokens": 120, "output_tokens": 45, "total_tokens": 165}
 
 _STATS_ZERO = {"requests": 0, "degraded": 0, "empty_retrieval": 0,
                "rate_limited": 0, "cache_hits": 0, "injection_flagged": 0,
-               "hybrid_degraded": 0}
+               "hybrid_degraded": 0, "rewrites": 0, "weak_retrieval": 0}
 
 
 def _flush_prefixes(*prefixes):
@@ -41,34 +43,34 @@ def _flush_prefixes(*prefixes):
             c.delete(key)
 
 
+def _mm(text, usage=None):
+    """多模态端点响应替身（批次七端点迁移）：choices[0].message.content = [{'text': ...}]。"""
+    return MagicMock(status_code=200,
+                     output=MagicMock(choices=[MagicMock(
+                         message=MagicMock(content=[{"text": text}]))]),
+                     usage=usage)
+
+
 def _json_ask(llm_usage=None):
     """打一发 JSON 形态 /api/ask（检索/嵌入/LLM 全 mock）。"""
     with patch("storage.embedder.embed_texts") as m_embed, \
-         patch("dashscope.Generation.call") as m_llm, \
+         patch("dashscope.MultiModalConversation.call") as m_llm, \
          patch("retrieval.searcher.search_with_rerank") as m_search:
         m_embed.return_value = [[0.1] * 1024]
         m_search.return_value = CTX
-        m_llm.return_value = MagicMock(
-            status_code=200,
-            output=MagicMock(text="依赖注入是 FastAPI 核心机制 [1]。"),
-            usage=llm_usage,
-        )
+        m_llm.return_value = _mm("依赖注入是 FastAPI 核心机制 [1]。", usage=llm_usage)
         return client.post("/api/ask", json={"question": "依赖注入是什么？"})
 
 
 def _stream_ask(llm_usage=None):
     """打一发流式 /api/ask（末帧带 usage），返回 SSE 事件列表。"""
     with patch("storage.embedder.embed_texts") as m_embed, \
-         patch("dashscope.Generation.call") as m_llm, \
+         patch("dashscope.MultiModalConversation.call") as m_llm, \
          patch("retrieval.searcher.search_with_rerank") as m_search:
         m_embed.return_value = [[0.1] * 1024]
         m_search.return_value = CTX
-        m_llm.return_value = iter([
-            MagicMock(status_code=200, output=MagicMock(text="依赖注入"), usage=None),
-            MagicMock(status_code=200,
-                      output=MagicMock(text="是 FastAPI 核心机制 [1]。"),
-                      usage=llm_usage),
-        ])
+        m_llm.return_value = iter([_mm("依赖注入"),
+                                   _mm("是 FastAPI 核心机制 [1]。", usage=llm_usage)])
         with client.stream("POST", "/api/ask",
                            json={"question": "依赖注入是什么？", "stream": True}) as resp:
             events = [json.loads(line[len("data: "):])
@@ -79,7 +81,7 @@ def _stream_ask(llm_usage=None):
 def _degraded_ask():
     """打一发 LLM 失败的 /api/ask（触发降级路径 + 重试后仍失败）。"""
     with patch("storage.embedder.embed_texts") as m_embed, \
-         patch("dashscope.Generation.call") as m_llm, \
+         patch("dashscope.MultiModalConversation.call") as m_llm, \
          patch("retrieval.searcher.search_with_rerank") as m_search:
         m_embed.return_value = [[0.1] * 1024]
         m_search.return_value = CTX
@@ -90,7 +92,7 @@ def _degraded_ask():
 def _empty_ask():
     """打一发空检索的 /api/ask（不调 LLM）。"""
     with patch("storage.embedder.embed_texts") as m_embed, \
-         patch("dashscope.Generation.call") as m_llm, \
+         patch("dashscope.MultiModalConversation.call") as m_llm, \
          patch("retrieval.searcher.search_with_rerank") as m_search:
         m_embed.return_value = [[0.1] * 1024]
         m_search.return_value = []
@@ -196,6 +198,39 @@ class TestUsageAccounting:
         assert usage.get_usage(key_id="anon")["global"]["output_tokens"] == 8
         assert usage.get_usage(key_id="anon")["global"]["requests"] == 1
 
+    def test_stream_usage_uses_final_frame_not_per_frame_sum(self):
+        """多模态流式每帧带累计 usage（批次七端点迁移），LangChain 聚合 chunk
+        时 usage 逐帧相加——中间帧挂账会把账本加成天价；只有收尾帧
+        （finish_reason 非 null）允许挂账。mock 两帧都带 usage，断言取末帧值。"""
+        _flush_prefixes("usage:")
+        with patch("storage.embedder.embed_texts") as m_embed, \
+             patch("dashscope.MultiModalConversation.call") as m_llm, \
+             patch("retrieval.searcher.search_with_rerank") as m_search:
+            m_embed.return_value = [[0.1] * 1024]
+            m_search.return_value = CTX
+
+            def _frame(text, out_tokens, finish):
+                return MagicMock(
+                    status_code=200,
+                    output=MagicMock(choices=[MagicMock(
+                        message=MagicMock(content=[{"text": text}]),
+                        finish_reason=finish)]),
+                    usage=MagicMock(input_tokens=30, output_tokens=out_tokens),
+                )
+
+            m_llm.return_value = iter([
+                _frame("依赖注入", 4, "null"),                    # 中间帧：累计值，必须忽略
+                _frame("是 FastAPI 核心机制 [1]。", 8, "stop"),   # 收尾帧：终值
+            ])
+            with client.stream("POST", "/api/ask",
+                               json={"question": "依赖注入是什么？", "stream": True}) as resp:
+                events = [json.loads(line[len("data: "):])
+                          for line in resp.iter_lines() if line.startswith("data: ")]
+        assert events[-1]["type"] == "done"
+        assert events[-1]["usage"] == {"input_tokens": 30, "output_tokens": 8,
+                                       "total_tokens": 38}
+        assert usage.get_usage(key_id="anon")["global"]["output_tokens"] == 8
+
     def test_empty_retrieval_records_nothing(self):
         """空检索不调 LLM → usage 为 None，全局 token 零增长"""
         _flush_prefixes("usage:")
@@ -217,14 +252,16 @@ class TestUsageAccounting:
 
 class TestStats:
     def test_counters_reconcile_with_requests(self):
-        """连续请求后计数逐项对上：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记 / 混合降级"""
+        """连续请求后计数逐项对上：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记
+        / 混合降级 / 改写 / 弱检索（批次七 mock 路径单轮直通 → 后两键恒零）"""
         _flush_prefixes("stats:", "ratelimit:", "resp:")
         _json_ask()
         _json_ask()
         assert usage.get_stats() == {"requests": 2, "degraded": 0,
                                      "empty_retrieval": 0, "rate_limited": 0,
                                      "cache_hits": 0, "injection_flagged": 0,
-                                     "hybrid_degraded": 0}
+                                     "hybrid_degraded": 0, "rewrites": 0,
+                                     "weak_retrieval": 0}
 
         resp = _degraded_ask()                              # 降级计数（重试 1 次后仍失败）
         assert resp.json()["status"] == "degraded"
@@ -232,7 +269,8 @@ class TestStats:
         assert usage.get_stats() == {"requests": 4, "degraded": 1,
                                      "empty_retrieval": 1, "rate_limited": 0,
                                      "cache_hits": 0, "injection_flagged": 0,
-                                     "hybrid_degraded": 0}
+                                     "hybrid_degraded": 0, "rewrites": 0,
+                                     "weak_retrieval": 0}
 
         monkey_limits = pytest.MonkeyPatch()
         monkey_limits.setattr(settings, "RATE_LIMIT_ASK_ANON", 1)
@@ -245,14 +283,15 @@ class TestStats:
         assert usage.get_stats() == {"requests": 6, "degraded": 1,
                                      "empty_retrieval": 1, "rate_limited": 1,
                                      "cache_hits": 0, "injection_flagged": 0,
-                                     "hybrid_degraded": 0}
+                                     "hybrid_degraded": 0, "rewrites": 0,
+                                     "weak_retrieval": 0}
 
     def test_stats_endpoint_shape(self):
-        """GET /api/stats：七项计数、整数类型（批次六 +hybrid_degraded）"""
+        """GET /api/stats：九项计数、整数类型（批次七 +rewrites/+weak_retrieval）"""
         body = client.get("/api/stats").json()
         assert set(body) == {"requests", "degraded", "empty_retrieval",
                              "rate_limited", "cache_hits", "injection_flagged",
-                             "hybrid_degraded"}
+                             "hybrid_degraded", "rewrites", "weak_retrieval"}
         assert all(isinstance(v, int) for v in body.values())
 
 

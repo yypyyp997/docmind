@@ -122,16 +122,18 @@ class TestAskSession:
 
     def _ask(self, question, session_id="", answer="依赖注入是 FastAPI 核心机制"):
         with patch("storage.embedder.embed_texts") as mock_embed, \
-             patch("dashscope.Generation.call") as mock_llm, \
+             patch("dashscope.MultiModalConversation.call") as mock_llm, \
              patch("retrieval.searcher.search_with_rerank") as mock_search:
             mock_embed.return_value = [[0.1] * 1024]
             mock_search.return_value = [
                 {"heading_path": "依赖注入", "content": "FastAPI 依赖注入系统", "page": None,
                  "doc_name": "features.md", "distance": 0.2}
             ]
-            resp = MagicMock(status_code=200)
-            resp.output.text = answer + "\n来源: [1]"
-            mock_llm.return_value = resp
+            mock_llm.return_value = MagicMock(
+                status_code=200,
+                output=MagicMock(choices=[MagicMock(
+                    message=MagicMock(content=[{"text": answer + "\n来源: [1]"}]))]),
+            )
             body = client.post("/api/ask",
                                json={"question": question, "session_id": session_id}).json()
         return body, mock_llm
@@ -147,7 +149,7 @@ class TestAskSession:
         sid = first["session_id"]
         second, mock_llm = self._ask("刚才第一句话说了什么？", session_id=sid)
         assert second["session_id"] == sid
-        prompt = mock_llm.call_args.kwargs["prompt"]
+        prompt = mock_llm.call_args.kwargs["messages"][0]["content"][0]["text"]
         assert "依赖注入是什么？" in prompt              # 第一轮问题进提示词
         assert "依赖注入是 FastAPI 核心机制" in prompt   # 第一轮回答进提示词
 
@@ -157,7 +159,7 @@ class TestAskStreamEndpoint:
     def _stream(self, question, session_id="", answer="依赖注入是 FastAPI 核心机制"):
         import json as _json
         with patch("storage.embedder.embed_texts") as mock_embed, \
-             patch("dashscope.Generation.call") as mock_llm, \
+             patch("dashscope.MultiModalConversation.call") as mock_llm, \
              patch("retrieval.searcher.search_with_rerank") as mock_search:
             mock_embed.return_value = [[0.1] * 1024]
             mock_search.return_value = [
@@ -166,7 +168,10 @@ class TestAskStreamEndpoint:
             ]
             chunks = ["依赖注入", "是 FastAPI 核心机制 [1]。"]
             mock_llm.return_value = iter([
-                MagicMock(status_code=200, output=MagicMock(text=t)) for t in chunks
+                MagicMock(status_code=200,
+                          output=MagicMock(choices=[MagicMock(
+                              message=MagicMock(content=[{"text": t}]))]))
+                for t in chunks
             ])
             with client.stream("POST", "/api/ask",
                                json={"question": question, "session_id": session_id,
@@ -195,7 +200,7 @@ class TestAskStreamEndpoint:
         first, _ = self._stream("依赖注入是什么？")
         sid = first[-1]["session_id"]
         _, mock_llm = self._stream("刚才第一句话说了什么？", session_id=sid)
-        prompt = mock_llm.call_args.kwargs["prompt"]
+        prompt = mock_llm.call_args.kwargs["messages"][0]["content"][0]["text"]
         assert "依赖注入是什么？" in prompt              # 第一轮问题进提示词
         assert "依赖注入是 FastAPI 核心机制" in prompt   # 第一轮回答进提示词
 

@@ -41,15 +41,19 @@ def _context_segment(prompt: str) -> str:
 def _ask(ctx, question="这份文档说了什么？"):
     """打一发 JSON /api/ask（全 mock），同时带回 LLM 实际收到的 prompt。"""
     with patch("storage.embedder.embed_texts") as m_embed, \
-         patch("dashscope.Generation.call") as m_llm, \
+         patch("dashscope.MultiModalConversation.call") as m_llm, \
          patch("retrieval.searcher.search_with_rerank") as m_search:
         m_embed.return_value = [[0.1] * 1024]
         m_search.return_value = ctx
-        m_llm.return_value = MagicMock(status_code=200,
-                                       output=MagicMock(text="依据文档回答 [1]。"),
-                                       usage=None)
+        m_llm.return_value = MagicMock(
+            status_code=200,
+            output=MagicMock(choices=[MagicMock(
+                message=MagicMock(content=[{"text": "依据文档回答 [1]。"}]))]),
+            usage=None,
+        )
         resp = client.post("/api/ask", json={"question": question})
-        prompt = m_llm.call_args.kwargs["prompt"] if m_llm.call_count else ""
+        prompt = (m_llm.call_args.kwargs["messages"][0]["content"][0]["text"]
+                  if m_llm.call_count else "")
     return resp, prompt
 
 
@@ -108,12 +112,14 @@ def test_flagged_count_reaches_response_and_stats():
 def test_stream_done_carries_flagged_count():
     """流式形态：done 事件带 injection_flagged（批次四增量字段）"""
     with patch("storage.embedder.embed_texts") as m_embed, \
-         patch("dashscope.Generation.call") as m_llm, \
+         patch("dashscope.MultiModalConversation.call") as m_llm, \
          patch("retrieval.searcher.search_with_rerank") as m_search:
         m_embed.return_value = [[0.1] * 1024]
         m_search.return_value = CTX_INJ
         m_llm.return_value = iter([
-            MagicMock(status_code=200, output=MagicMock(text="依据文档回答 [1]。"),
+            MagicMock(status_code=200,
+                      output=MagicMock(choices=[MagicMock(
+                          message=MagicMock(content=[{"text": "依据文档回答 [1]。"}]))]),
                       usage=None),
         ])
         with client.stream("POST", "/api/ask",

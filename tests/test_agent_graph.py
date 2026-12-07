@@ -2,13 +2,21 @@
 
 测试策略：
 - mock retrieval.searcher.search_with_rerank（检索层已被 searcher 测试覆盖）
-- mock dashscope.Generation.call（生成层不在本层测真实调用）
-- 只测 LangGraph 的编排契约：节点串联、状态传递、引用解析、降级路径
+- mock dashscope.MultiModalConversation.call（生成层不在本层测真实调用）
+- 只测 LangGraph 的编排契约：节点串联、条件边回环、状态传递、引用解析、降级路径
+
+批次七（查询理解）mock 约定：
+- ask() 路径 dashscope 按「调用序」分流（side_effect 列表 = 执行顺序：浓缩/改写
+  在前、生成在后）；流式用 kwargs.get("stream") 分流——只有生成走 _stream，
+  浓缩/改写恒为非流式 _generate（无流式回调，不进 messages 事件流）
+- 失败注入用 Exception("... down")：不命中瞬时故障标记 → 不重试，直接走降级
+  分支（不会放大调用次数，与 call_with_retry 的故障分类契约一致）
+- 契约变化点：检索空 → grade 判弱 → 触发一次补救改写。原「完全不调 LLM」
+  变为「生成调用为零、改写调用一次」——两个空检索用例按新契约更新
 """
-import re
 from unittest.mock import patch, MagicMock
 
-import pytest
+from config.settings import settings
 
 ### --- 夹具：构造可控的检索结果与 LLM 响应 ---
 
@@ -19,11 +27,23 @@ CTX = [
      "doc_name": "fastapi_index.md", "distance": 0.22},
 ]
 
-def _mock_llm(text: str):
-    """构造 dashscope 响应替身。"""
+_HISTORY = [
+    {"role": "user", "content": "深蹲要注意什么？"},
+    {"role": "assistant", "content": "膝盖对准脚尖，循序渐进 [1]。"},
+]
+
+def _scored(ctxs: list[dict], score: float) -> list[dict]:
+    """给检索结果统一打精排分（grade 启发式的输入）。"""
+    return [{**c, "rerank_score": score} for c in ctxs]
+
+def _mock_llm(text: str, usage=None):
+    """构造 dashscope 多模态端点响应替身（usage 可选：usage_metadata 记账用例）。
+
+    响应形态（批次七端点迁移）：choices[0].message.content = [{'text': ...}]。"""
     resp = MagicMock()
     resp.status_code = 200
-    resp.output.text = text
+    resp.output.choices = [MagicMock(message=MagicMock(content=[{"text": text}]))]
+    resp.usage = usage
     return resp
 
 ### --- 用例 ---
@@ -36,7 +56,7 @@ class TestGraphBuild:
         assert graph is not None
 
 class TestAskFlow:
-    @patch("dashscope.Generation.call")
+    @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_ask_full_flow(self, mock_search, mock_llm_call):
         """完整链路：检索 2 条 → LLM 带引用回答 → sources 解析正确。"""
@@ -51,19 +71,30 @@ class TestAskFlow:
         assert [s["ref"] for s in result["sources"]] == [1, 2]
         assert result["sources"][0]["doc_name"] == "fastapi_index.md"
         assert result["sources"][0]["page"] == 12
+        assert result["rewrites"] == 0                  # 单轮直通：无浓缩无补救
+        assert result["weak_retrieval"] is False        # 无精排分 → fail-open 不判弱
 
-    @patch("dashscope.Generation.call")
+    @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
-    def test_ask_empty_retrieval_skips_llm(self, mock_search, mock_llm_call):
-        """检索 0 条 → 不调 LLM，直接"知识库中没有相关内容。"（省钱+零幻觉）。"""
+    def test_ask_empty_retrieval_skips_generate_llm(self, mock_search, mock_llm_call):
+        """空检索：补救改写原样返回 → 二轮仍空 → 生成 LLM 零调用，直接诚实话术。
+
+        批次七契约：检空触发 grade→rewrite（一次改写调用），改写原样返回不计次；
+        生成调用始终为零（省钱+零幻觉）。
+        """
         mock_search.return_value = []
+        mock_llm_call.return_value = _mock_llm("完全无关的问题")   # 改写结果 == 原查询
         from agent.graph import ask
         result = ask("完全无关的问题")
         assert result["answer"] == "知识库中没有相关内容。"
         assert result["sources"] == []
-        mock_llm_call.assert_not_called()
+        assert result["rewrites"] == 0
+        assert result["weak_retrieval"] is True                    # 两轮都空，残差可见
+        assert mock_llm_call.call_count == 1                       # 只有改写调用
+        assert mock_llm_call.call_args.kwargs["model"] == settings.REWRITE_MODEL
+        assert mock_search.call_count == 2                         # 初检 + 补救一轮
 
-    @patch("dashscope.Generation.call")
+    @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_ask_llm_failure_sets_error(self, mock_search, mock_llm_call):
         """LLM 失败 → llm_error 非空，answer 为空（调用方决定降级）。"""
@@ -75,24 +106,160 @@ class TestAskFlow:
         assert "InternalError" in result["llm_error"]
         assert result["sources"] == []
 
-class TestMultiTurn:
-    @patch("dashscope.Generation.call")
+class TestQueryUnderstanding:
+    """批次七：condense + grade + rewrite 条件边回环（ADR-003 触发器 1 启用）。"""
+
+    @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
-    def test_ask_history_enters_prompt(self, mock_search, mock_llm_call):
-        """多轮：装配好的历史进入提示词（模型能看见上文）"""
+    def test_ask_condense_updates_search_query(self, mock_search, mock_llm_call):
+        """多轮浓缩：追问经 LCEL 链改写成独立检索式——检索用浓缩式，生成仍用原话。"""
+        condensed = "深蹲安全要点 膝盖方向"
         mock_search.return_value = CTX
-        mock_llm_call.return_value = _mock_llm("好的 [1]。\n来源: [1]")
-        history = [
-            {"role": "user", "content": "深蹲要注意什么？"},
-            {"role": "assistant", "content": "膝盖对准脚尖，循序渐进 [1]。"},
+        mock_llm_call.side_effect = [
+            _mock_llm(condensed),                                   # 第 1 次：浓缩
+            _mock_llm("膝盖与脚尖方向一致 [1]。\n来源: [1]"),        # 第 2 次：生成
         ]
         from agent.graph import ask
-        ask("第二点展开说说", history=history)
-        prompt = mock_llm_call.call_args.kwargs["prompt"]
+        result = ask("那第二点展开说说", history=_HISTORY)
+        assert mock_search.call_count == 1
+        assert mock_search.call_args.args[0] == condensed           # 检索用浓缩式
+        assert result["search_query"] == condensed
+        assert result["rewrites"] == 1
+        assert mock_llm_call.call_count == 2
+        prompt = mock_llm_call.call_args.kwargs["messages"][0]["content"][0]["text"]  # 最后一次调用 = 生成
+        assert "那第二点展开说说" in prompt                          # 生成提示词仍是用户原话
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_ask_single_turn_skips_condense(self, mock_search, mock_llm_call):
+        """单轮零浓缩：直通零额外调用，检索用原话（成本有界的第一层）。"""
+        mock_search.return_value = CTX
+        mock_llm_call.return_value = _mock_llm("膝盖对准脚尖 [1]。")
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert mock_llm_call.call_count == 1                        # 仅生成
+        assert mock_search.call_args.args[0] == "深蹲要注意什么？"
+        assert result["rewrites"] == 0
+        assert result["search_query"] == "深蹲要注意什么？"
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_ask_weak_retrieval_triggers_rewrite_and_merge(self, mock_search, mock_llm_call):
+        """弱检索补救：低精排分 → grade 判弱 → 改写重检索 → 两轮按 chunk 合并取优。"""
+        mock_search.side_effect = [_scored(CTX, 0.1), _scored(CTX, 0.9)]
+        mock_llm_call.side_effect = [
+            _mock_llm("深蹲 膝盖 保护 要点"),                        # 第 1 次：补救改写
+            _mock_llm("膝盖对准脚尖 [1]。\n来源: [1]"),              # 第 2 次：生成
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert mock_search.call_count == 2
+        assert mock_search.call_args_list[0].args[0] == "深蹲要注意什么？"
+        assert mock_search.call_args_list[1].args[0] == "深蹲 膝盖 保护 要点"
+        assert len(result["contexts"]) == 2                         # 同 chunk 去重，不叠加
+        assert result["contexts"][0]["rerank_score"] == 0.9         # 两轮取优
+        assert result["weak_retrieval"] is False
+        assert result["rewrites"] == 1
+        assert result["rewrite_rounds"] == 1
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_ask_rewrite_round_bounded(self, mock_search, mock_llm_call, monkeypatch):
+        """轮数有界：两轮都低分 → 恰好初检 + 1 次补救，不再回环；弱信号保留可见。"""
+        monkeypatch.setattr(settings, "REWRITE_MAX_ROUNDS", 1)
+        mock_search.side_effect = [_scored(CTX, 0.1), _scored(CTX, 0.2)]
+        mock_llm_call.side_effect = [
+            _mock_llm("深蹲 膝盖 保护 要点"),
+            _mock_llm("膝盖对准脚尖 [1]。"),
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert mock_search.call_count == 2
+        assert result["weak_retrieval"] is True                     # 两轮都弱 → 残差透出
+        assert result["rewrite_rounds"] == 1
+        assert result["rewrites"] == 1
+        assert result["answer"] == "膝盖对准脚尖 [1]。"
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_ask_rewrite_llm_failure_keeps_original_query(self, mock_search, mock_llm_call):
+        """改写失败：保留原查询再检索一轮（轮次照耗、不计改写），问答不阻断。"""
+        mock_search.side_effect = [_scored(CTX, 0.1), _scored(CTX, 0.9)]
+        mock_llm_call.side_effect = [
+            Exception("rewrite down"),                              # 非瞬时 → 不重试
+            _mock_llm("膝盖对准脚尖 [1]。\n来源: [1]"),
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert mock_search.call_count == 2
+        assert mock_search.call_args_list[1].args[0] == "深蹲要注意什么？"   # 二轮仍原查询
+        assert result["rewrites"] == 0
+        assert result["rewrite_rounds"] == 1                        # 轮次照常消耗
+        assert result["answer"] == "膝盖对准脚尖 [1]。\n来源: [1]"
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_ask_kill_switch_disables_query_understanding(self, mock_search, mock_llm_call,
+                                                          monkeypatch):
+        """kill switch：开关关 + 有历史 → 零浓缩；grade 不评估（低分也不触发补救）。"""
+        monkeypatch.setattr(settings, "AGENTIC_REWRITE_ENABLED", False)
+        mock_search.return_value = _scored(CTX, 0.1)                # 低分：开关关时不评估
+        mock_llm_call.return_value = _mock_llm("膝盖对准脚尖 [1]。\n来源: [1]")
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？", history=_HISTORY)
+        assert mock_search.call_count == 1
+        assert mock_search.call_args.args[0] == "深蹲要注意什么？"   # 历史不进检索
+        assert mock_llm_call.call_count == 1                        # 仅生成
+        assert result["weak_retrieval"] is False
+        assert result["rewrites"] == 0
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_ask_condense_failure_degrades_to_original(self, mock_search, mock_llm_call):
+        """浓缩失败：保留原问题继续（降级不阻断），答案照常产出。"""
+        mock_search.return_value = CTX
+        mock_llm_call.side_effect = [
+            Exception("condense down"),                             # 非瞬时 → 不重试
+            _mock_llm("膝盖对准脚尖 [1]。\n来源: [1]"),
+        ]
+        from agent.graph import ask
+        result = ask("那第二点展开说说", history=_HISTORY)
+        assert mock_search.call_args.args[0] == "那第二点展开说说"   # 原问题检索
+        assert result["rewrites"] == 0
+        assert result["search_query"] == "那第二点展开说说"
+        assert result["answer"] == "膝盖对准脚尖 [1]。\n来源: [1]"
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_ask_usage_merged_across_calls(self, mock_search, mock_llm_call):
+        """usage 合并：LangGraph 回传是覆盖不是增量——浓缩 + 生成 token 相加不丢账。"""
+        mock_search.return_value = CTX
+        mock_llm_call.side_effect = [
+            _mock_llm("深蹲安全要点 膝盖方向",
+                      usage=MagicMock(input_tokens=10, output_tokens=5)),
+            _mock_llm("膝盖对准脚尖 [1]。",
+                      usage=MagicMock(input_tokens=100, output_tokens=50)),
+        ]
+        from agent.graph import ask
+        result = ask("那第二点展开说说", history=_HISTORY)
+        assert result["usage"] == {"input_tokens": 110, "output_tokens": 55,
+                                   "total_tokens": 165}
+
+class TestMultiTurn:
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_ask_history_enters_prompt(self, mock_search, mock_llm_call):
+        """多轮：装配好的历史进入生成提示词（模型能看见上文）；检索侧的浓缩
+        由 TestQueryUnderstanding.test_ask_condense_updates_search_query 覆盖"""
+        mock_search.return_value = CTX
+        mock_llm_call.return_value = _mock_llm("好的 [1]。\n来源: [1]")
+        from agent.graph import ask
+        ask("第二点展开说说", history=_HISTORY)
+        prompt = mock_llm_call.call_args.kwargs["messages"][0]["content"][0]["text"]
         assert "深蹲要注意什么？" in prompt        # 上文的问题在
         assert "循序渐进" in prompt                # 上文的回答在
 
-    @patch("dashscope.Generation.call")
+    @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_ask_no_history_prompt_has_placeholder(self, mock_search, mock_llm_call):
         """单轮：无历史 → 历史段为占位文本（向后兼容契约）"""
@@ -100,17 +267,15 @@ class TestMultiTurn:
         mock_llm_call.return_value = _mock_llm("好的 [1]。\n来源: [1]")
         from agent.graph import ask
         ask("深蹲要注意什么？")
-        assert "（无，本轮为会话首轮）" in mock_llm_call.call_args.kwargs["prompt"]
+        assert "（无，本轮为会话首轮）" in mock_llm_call.call_args.kwargs["messages"][0]["content"][0]["text"]
 
 class TestAskStream:
     def _stream(self, question="深蹲要注意什么？", history=None, session_id="s1",
                 chunks=("深蹲时膝盖", "对准脚尖 [1]。")):
-        with patch("dashscope.Generation.call") as mock_llm, \
+        with patch("dashscope.MultiModalConversation.call") as mock_llm, \
              patch("retrieval.searcher.search_with_rerank") as mock_search:
             mock_search.return_value = CTX
-            mock_llm.return_value = iter([
-                MagicMock(status_code=200, output=MagicMock(text=t)) for t in chunks
-            ])
+            mock_llm.return_value = iter([_mock_llm(t) for t in chunks])
             from agent.graph import ask_stream
             events = list(ask_stream(question, history=history, session_id=session_id))
         return events
@@ -132,20 +297,22 @@ class TestAskStream:
         events = self._stream(session_id="sess-1")
         assert events[0] == {"type": "session", "session_id": "sess-1"}
 
-    def test_stream_empty_retrieval_skips_llm(self):
-        """空检索：不调 LLM，诚实话术作为单条增量"""
-        with patch("dashscope.Generation.call") as mock_llm, \
+    def test_stream_empty_retrieval_skips_generate_llm(self):
+        """空检索：补救改写原样返回 → 二轮仍空 → 生成 LLM 零调用，weak_retrieval 进 done"""
+        with patch("dashscope.MultiModalConversation.call") as mock_llm, \
              patch("retrieval.searcher.search_with_rerank") as mock_search:
             mock_search.return_value = []
+            mock_llm.return_value = _mock_llm("任意问题")   # 改写原样返回
             from agent.graph import ask_stream
             events = list(ask_stream("任意问题", session_id="s"))
-        assert [e["type"] for e in events] == ["session", "retrieved", "delta", "done"]
+        assert [e["type"] for e in events] == ["session", "retrieved", "retrieved", "delta", "done"]
         assert "知识库中没有相关内容。" in events[-2]["text"]
-        mock_llm.assert_not_called()
+        assert events[-1]["weak_retrieval"] is True
+        assert events[-1]["rewrites"] == 0
 
     def test_stream_llm_error_yields_error_event(self):
         """LLM 失败 → error 事件收尾，无 done"""
-        with patch("dashscope.Generation.call") as mock_llm, \
+        with patch("dashscope.MultiModalConversation.call") as mock_llm, \
              patch("retrieval.searcher.search_with_rerank") as mock_search:
             mock_search.return_value = CTX
             mock_llm.return_value = iter([
@@ -156,3 +323,35 @@ class TestAskStream:
         assert events[-1]["type"] == "error"
         assert "InternalError" in events[-1]["detail"]
         assert not any(e["type"] == "done" for e in events)
+
+    def test_stream_rewrite_event_contract(self):
+        """批次七事件契约：rewrite（source=condense|corrective）在对应 retrieved 前；
+        补救回环下 retrieved 多次；done 带 rewrites / weak_retrieval。
+        回归守卫：浓缩/改写链已 bind(stream=False)——其 token 不得混进 delta
+        （泄漏时 delta 会先于 rewrite 事件出现，序列断言先炸）。"""
+        with patch("dashscope.MultiModalConversation.call") as mock_llm, \
+             patch("retrieval.searcher.search_with_rerank") as mock_search:
+            mock_search.side_effect = [_scored(CTX, 0.1), _scored(CTX, 0.9)]
+            seq = {"n": 0}
+
+            def fake_llm(*args, **kwargs):
+                if kwargs.get("stream"):        # 只有生成走流式
+                    return iter(_mock_llm(t) for t in ("膝盖对准脚尖，", "循序渐进 [1]。"))
+                seq["n"] += 1                   # 非流式：第 1 次=浓缩，第 2 次=补救改写
+                return _mock_llm("深蹲安全要点 膝盖方向" if seq["n"] == 1
+                                 else "深蹲 膝盖 保护")
+            mock_llm.side_effect = fake_llm
+            from agent.graph import ask_stream
+            events = list(ask_stream("那第二点展开说说", history=_HISTORY, session_id="s7"))
+        types = [e["type"] for e in events]
+        assert types == ["session", "rewrite", "retrieved", "rewrite",
+                         "retrieved", "delta", "delta", "done"]
+        assert events[1]["source"] == "condense"
+        assert events[1]["query"] == "深蹲安全要点 膝盖方向"
+        assert events[3]["source"] == "corrective"
+        assert events[3]["query"] == "深蹲 膝盖 保护"
+        done = events[-1]
+        assert done["rewrites"] == 2                            # 浓缩 + 补救
+        assert done["weak_retrieval"] is False
+        assert done["answer"] == "膝盖对准脚尖，循序渐进 [1]。"   # 全量 = 生成 token，无浓缩/改写文本混入
+        assert "".join(e["text"] for e in events if e["type"] == "delta") == done["answer"]

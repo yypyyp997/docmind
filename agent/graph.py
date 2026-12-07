@@ -1,7 +1,8 @@
-"""Agent 层：LangGraph 问答图（检索 → 生成 → 组装），引用溯源输出。
+"""Agent 层：LangGraph 问答图（查询理解 → 检索 → 生成 → 组装），引用溯源输出。
 
-图结构（agent/__init__.py 的设计契约：双层图简化为单层线性）：
-    START → retrieve → generate → build_answer → END
+图结构（agent/__init__.py 的设计契约：双层图简化为单层图）：
+    START → prepare_query → retrieve → grade ─┬─（弱检索且有额度）→ rewrite → retrieve（回环）
+                                              └─（否则）→ generate → build_answer → END
 
 两种执行形态共用同一张图（编排单源，入口两个）：
 - ask()：graph.invoke —— 阻塞跑完返回终态（/api/ask stream=false）
@@ -16,23 +17,38 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
   （dashscope 对限流/5xx 返回非 200 响应对象而非异常，只圈调用会漏掉最该重试的场景）；
   流式 _stream 不重试——断流重发会让 SSE 客户端收到重复 token
 - 超时经 dashscope 的 request_timeout 按次覆盖（已核 SDK 源码：
-  legacy_1x/client/base_api.py kwargs.pop("request_timeout")；
-  流式语义 = chunk 间空闲超时，非流式 = 整请求超时）
+  legacy_1x/client/base_api.py kwargs.pop("request_timeout")；流式语义 = chunk 间空闲超时）
 
 批次二（可观测性）：
-- usage 记账：dashscope 响应的 usage（input/output_tokens）归一化为 LangChain
-  标准 usage_metadata 挂在 AIMessage 上 → generate 节点回传进图状态 → api 层落
-  Redis 三维度。流式形态的 usage 随最后一个 chunk 到达（服务端契约：末帧带全量
-  计费），挂在该 chunk 上经 chunks 聚合后仍是全量；两种形态共用 generate 节点的
-  抽取代码（编排单源原则不破）
+- usage 记账：dashscope 响应的 usage 归一化为 LangChain 标准 usage_metadata
+  → generate 节点回传进图状态 → api 层落 Redis 三维度。批次七起浓缩/改写的
+  token 同样入账——每个会调 LLM 的节点都必须把 usage 并入 state
+  （LangGraph 回传是整体覆盖不是增量，不合并就会丢账）
 
 批次四（注入防线）：
-- 机制层清洗：检索内容在渲染进提示词前经 sanitize_context 清洗（fitness 9.22
-  双层防御的机制层；提示词层在 qa_prompt 规则 8-10）。清洗点唯一——_generate
-  里 JSON 与流式共用；contexts/sources 保持原始内容（清洗只作用于提示词，
-  不污染展示与溯源）
-- injection_flagged 进图状态：本轮被标记的疑似指令片段数，api 层据此计数进
-  stats（观测职责在 api 层，图不碰存储——沿用批次二的分层）
+- 机制层清洗：检索内容在渲染进提示词前经 sanitize_context 清洗。清洗点唯一——
+  _generate 里 JSON 与流式共用；contexts/sources 保持原始内容
+- injection_flagged 进图状态，api 层据此计数进 stats（观测职责在 api 层，图不碰存储）
+
+批次七（查询理解，ADR-003 预留的条件边触发器按计划启用）：
+- 多轮浓缩（condense）：历史只进生成提示词不进检索是缺口——"第二点展开说说"
+  按字面检索必然跑偏。prepare_query 用 LCEL 子链（prompt | 轻模型 | 取响应）把
+  追问+历史浓缩成独立检索式；单轮直通零调用
+- 弱检索补救（grade + rewrite）：启发式评估（空结果或精排分低于阈值，不用 LLM；
+  fail-open——精排降级无分数信号就不判弱），弱则改写重检索，两轮结果按 chunk
+  去重取优合并（不加 rerank 调用）；REWRITE_MAX_ROUNDS 有界
+- 成本三件套：AGENTIC_REWRITE_ENABLED（kill switch，关 = 批次六行为原样）
+  + REWRITE_MAX_ROUNDS=1 + REWRITE_MODEL 轻模型（qwen3.8-flash，成本分层；
+  模型名全走 settings 配置——qwen-turbo 下线事故后不再写死在代码里）
+- 降级方向：浓缩/改写失败保留原查询继续，绝不阻断问答主链路
+- 检索用 search_query（浓缩/改写后），生成提示词仍用 question 原话——
+  回答要对齐用户的问法，指代消解在生成层由规则 6 兜底
+- 质量闸门在离线（agentic_eval 真实链路 + faithfulness judge），运行时不做内联自检
+- 流式隔离（两层）：① 查询理解链 bind(stream=False)——LangGraph 流式执行时
+  节点内 Runnable 经 contextvar 继承图的流式回调，_should_stream 会把浓缩/改写
+  也路由进 _stream；② ask_stream 只透出 langgraph_node=generate 的 message 事件——
+  messages 模式对非流式 LLM 调用也会发出完整 AIMessage（实测），不过滤会把
+  浓缩/改写文本漏进 SSE 答案流（测试实锤后修复）
 """
 import re
 from typing import TypedDict
@@ -40,10 +56,15 @@ from typing import TypedDict
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage,AIMessageChunk, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, START, END
 
 from agent.prompts.qa_prompt import QA_SYSTEM_PROMPT, QA_USER_PROMPT
+from agent.prompts.rewrite_prompt import (
+    CONDENSE_SYSTEM_PROMPT, CONDENSE_USER_PROMPT,
+    REWRITE_SYSTEM_PROMPT, REWRITE_USER_PROMPT,
+)
 from config.settings import settings
 from utils.logger import get_logger
 from utils.resilience import call_with_retry
@@ -53,32 +74,49 @@ logger = get_logger("agent.graph")
 
 class QAState(TypedDict):
     """问答图的状态契约：节点间只通过这个字典传递数据。"""
-    question: str                    # 用户问题
+    question: str                    # 用户问题原话（生成提示词始终用它）
     doc_name: str                    # 可选文档过滤（"" = 不过滤）
     top_k: int                       # 返回切片数
-    contexts: list[dict]             # 检索切片（searcher 返回结构，原始内容）
-    query_vector: list[float] | None  # 问题向量（复用：知识库检索 + 会话召回）
+    search_query: str                # 实际用于检索的查询（浓缩/改写后；批次七）
+    contexts: list[dict]             # 检索切片（searcher 返回结构，原始内容；补救回环后为两轮合并）
+    rewrite_rounds: int              # 已执行的补救改写轮数（批次七，有界）
+    rewrites: int                    # 已应用的查询改写次数（浓缩+补救，批次七，api 层计数用）
+    weak_retrieval: bool             # 最终检索是否仍判弱（质量残差信号，批次七）
+    query_vector: list[float] | None  # 问题向量（复用：知识库检索 + 会话召回；改写后的新查询重新向量化）
     history: list[dict]              # 装配好的对话历史 [{"role","content"}]
     context_text: str                # 编号后的检索内容文本（已清洗）
     answer: str                      # LLM 生成的答案原文
     sources: list[dict]              # 溯源结构（引用解析结果）
     llm_error: str                   # LLM 调用失败信息（空 = 成功）
-    usage: dict | None               # 本轮 token 用量（usage_metadata 归一化；空检索/异常 → None）
+    usage: dict | None               # 本轮全部 LLM 调用的 token 用量累计（生成+浓缩+改写，批次七起合并记账）
     injection_flagged: int           # 本轮检索内容中被清洗机制标记的疑似指令片段数（批次四）
 
 def _retrieve(state: QAState) -> dict:
-    """检索节点：两阶段检索（召回→精排），失败降级为纯向量。"""
+    """检索节点：两阶段检索（召回→精排），失败降级为纯向量。
+
+    检索用 search_query（浓缩/改写后的查询）而非用户原话——查询理解发生在检索之前；
+    生成提示词仍用 question 原话（回答要对齐用户的问法）。
+    向量复用：查询未被改写时复用外部传入的问题向量（零额外调用）；
+    改写后的新查询语义已变，必须重新向量化（传 None 让 searcher 现算）。
+    第二轮（补救后）与第一轮结果合并：按 chunk 去重、精排分取优、上限 top_k。
+    """
     from retrieval.searcher import search_with_rerank
 
+    query = state.get("search_query") or state["question"]
+    reused_vector = state.get("query_vector") if query == state["question"] else None
     results = search_with_rerank(
-        state["question"],
+        query,
         recall_k=settings.RECALL_K,
         top_n=state["top_k"],
         doc_name=state["doc_name"] or None,
-        query_vector=state.get("query_vector"),
+        query_vector=reused_vector,
     )
+    previous = state.get("contexts") or []
+    if previous:
+        from retrieval.hybrid import merge_contexts
+        results = merge_contexts(previous, results, top_k=state["top_k"])
     logger.info("检索完成: %s 条", len(results),
-                extra={"hits": len(results), "question": state["question"][:50]})
+                extra={"hits": len(results), "query": query[:50]})
     return {"contexts": results}
 
 def _format_context(contexts: list[dict]) -> str:
@@ -127,13 +165,36 @@ def _usage_metadata(usage) -> dict | None:
         "total_tokens": input_tokens + output_tokens,
     }
 
+def _merge_usage(state_usage: dict | None, add: dict | None) -> dict | None:
+    """把一次 LLM 调用的 usage 并入累计值（批次二原则：所有调用都进账本）。
+
+    LangGraph 节点回传是整体覆盖不是增量——每个会调 LLM 的节点都要
+    先读 state.usage 合并自己的，否则浓缩/改写的 token 会被 generate 覆盖丢失。
+    """
+    if not add:
+        return state_usage
+    if not state_usage:
+        return dict(add)
+    keys = ("input_tokens", "output_tokens", "total_tokens")
+    return {k: int(state_usage.get(k) or 0) + int(add.get(k) or 0) for k in keys}
+
+def _pick_response(message) -> dict:
+    """AIMessage → {text, usage}。LCEL 子链的末段：StrOutputParser 会丢
+    usage_metadata——记账不能漏，所以自己取文本顺带把 usage 带出来。"""
+    text = message.content if isinstance(message.content, str) else str(message.content)
+    return {"text": (text or "").strip(), "usage": getattr(message, "usage_metadata", None)}
+
 class _QwenChatModel(BaseChatModel):
-    """qwen-max 的 LangChain ChatModel 封装：直调 dashscope（阻塞 + 流式）。
+    """qwen 的 LangChain ChatModel 封装：直调 dashscope（阻塞 + 流式）。
 
     存在的理由：graph 的 messages 流式模式只认 LangChain ChatModel 的
     callback 链——把项目既有的直调 dashscope 封装进这个抽象，
     同一张图就能同时服务 JSON 与流式两种形态（编排单源）。
-    不引第三方集成包：依赖面最小，dashscope 调用形态与 93 例基线完全同源。
+    不引第三方集成包：依赖面最小。
+    批次七（端点迁移）：现役 qwen 3.6/3.7/3.8 代全部只支持 multimodal-generation
+    端点（文本 Generation 端点报 InvalidParameter url error，探针实测），调用形态
+    随之切换；实例可按用途取不同模型：生成用主力（settings.QA_MODEL），查询理解用
+    轻模型（settings.REWRITE_MODEL）——成本分层，轻任务不烧主力模型的单价。
 
     可靠性（批次一）：非流式 _generate 做有限重试（瞬时故障指数退避）；
     流式 _stream 不重试。注意重试只放在 _generate 方法内是刻意的：
@@ -144,16 +205,46 @@ class _QwenChatModel(BaseChatModel):
     usage_metadata 上（非流式挂 AIMessage，流式挂末帧 AIMessageChunk）。
     """
 
-    model_name: str = "qwen-max"
+    model_name: str = ""             # 构造时必传；_make_llm 统一解析 settings 默认
     api_key: str = ""
 
     @property
     def _llm_type(self) -> str:
-        return "dashscope-generation"
+        return "dashscope-multimodal"
 
     def _convert(self, messages: list) -> str:
-        """System(规则) + Human(内容) 拼回 prompt 文本（dashscope prompt 式接口的输入）。"""
+        """System(规则) + Human(内容) 拼接为单段提示词文本（多模态端点单 user 消息的载荷）。"""
         return "\n\n".join(str(m.content) for m in messages)
+
+    def _payload(self, prompt: str, stream: bool) -> dict:
+        """多模态端点请求载荷（阻塞/流式共用一份参数，差异只在 stream 分支）。
+
+        enable_thinking=False：3.7/3.8 代默认开思考（实测轻问题多烧 ~25 倍输出
+        token、首 token 延迟数秒），RAG 问答与查询理解都不需要——显式关闭
+        （3.7-plus 官方文档称限制思考开，多模态端点实测可关，批次七探针）。
+        """
+        payload = dict(
+            model=self.model_name,
+            messages=[{"role": "user", "content": [{"text": prompt}]}],
+            api_key=self.api_key,
+            request_timeout=settings.LLM_TIMEOUT_SECONDS,
+            enable_thinking=False,
+        )
+        if stream:
+            payload.update(stream=True, incremental_output=True)
+        return payload
+
+    @staticmethod
+    def _resp_text(resp) -> str:
+        """多模态端点响应 → 正文：choices[0].message.content 是 [{'text': ...}] 列表。
+
+        思考关闭时 content 只含 text 块；思维链走 message.reasoning_content
+        独立字段，不混进正文。
+        """
+        content = resp.output.choices[0].message.content
+        if isinstance(content, list):
+            return "".join(i.get("text", "") for i in content if isinstance(i, dict))
+        return str(content or "")
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
         """阻塞生成：调用 + 状态码校验一起作为重试单元（瞬时故障有限重试）。"""
@@ -161,15 +252,10 @@ class _QwenChatModel(BaseChatModel):
         prompt = self._convert(messages)
 
         def _call() -> tuple[str, dict | None]:
-            resp = dashscope.Generation.call(
-                model=self.model_name,
-                prompt=prompt,
-                api_key=self.api_key,
-                request_timeout=settings.LLM_TIMEOUT_SECONDS,
-            )
+            resp = dashscope.MultiModalConversation.call(**self._payload(prompt, stream=False))
             if resp.status_code != 200:
                 raise RuntimeError(f"API {resp.code}: {resp.message}")
-            return (resp.output.text or "").strip(), _usage_metadata(resp.usage)
+            return self._resp_text(resp).strip(), _usage_metadata(resp.usage)
 
         text, usage_md = call_with_retry(
             _call,
@@ -182,38 +268,157 @@ class _QwenChatModel(BaseChatModel):
     def _stream(self, messages, stop=None, run_manager=None, **kwargs):
         """流式生成：逐段产出，不重试（断流重发 = 客户端收到重复 token）。
 
-        usage 在末帧（服务端契约）：哪个 chunk 带了非零 usage 就挂在哪个 chunk 上，
-        经 LangChain 的 chunk 聚合后全量不变。
+        usage 记账（批次七端点迁移后修订）：多模态流式每帧都带累计 usage，
+        而 LangChain 聚合 chunk 时 usage_metadata 逐帧相加（实测）——只在收尾帧
+        （finish_reason 非 null）挂账，聚合结果即真实总用量。
         """
         import dashscope
         prompt = self._convert(messages)
-        responses = dashscope.Generation.call(
-            model=self.model_name,
-            prompt=prompt,
-            api_key=self.api_key,
-            stream=True,
-            incremental_output=True,
-            request_timeout=settings.LLM_TIMEOUT_SECONDS,
-        )
+        responses = dashscope.MultiModalConversation.call(**self._payload(prompt, stream=True))
         for resp in responses:
             if resp.status_code != 200:
                 raise RuntimeError(f"API {resp.code}: {resp.message}")
-            delta = resp.output.text or ""
-            usage_md = _usage_metadata(resp.usage)
+            delta = self._resp_text(resp)
+            # 多模态流式每帧都带累计 usage（旧 Generation 仅末帧带）——LangChain
+            # 聚合 chunk 时 usage_metadata 逐帧相加（实测），中间帧挂账会把账本
+            # 加成天价。只在收尾帧（finish_reason 非 null）挂账，对齐批次二
+            # 「usage 挂末帧」的记账契约。
+            finish = getattr(resp.output.choices[0], "finish_reason", None)
+            usage_md = (_usage_metadata(resp.usage)
+                        if finish not in (None, "", "null") else None)
             if delta or usage_md:
                 yield ChatGenerationChunk(message=AIMessageChunk(
                     content=delta, usage_metadata=usage_md))
 
-def _make_llm() -> _QwenChatModel:
-    """构造聊天模型实例（独立函数：测试替换点）。"""
+def _make_llm(model_name: str | None = None) -> _QwenChatModel:
+    """构造聊天模型实例（独立函数：测试替换点）。
+
+    不传 → 主力（settings.QA_MODEL）；浓缩/改写显式传 REWRITE_MODEL——
+    成本分层，模型名一律走配置（qwen-turbo 下线事故后不再写死）。
+    """
     return _QwenChatModel(
-        model_name="qwen-max",
+        model_name=model_name or settings.QA_MODEL,
         api_key=settings.DASHSCOPE_API_KEY.get_secret_value(),
     )
+
+def _query_chain(system_prompt: str, user_prompt: str):
+    """查询理解链工厂（LCEL）：prompt | 轻模型（强制非流式）| 取文本+usage。
+
+    浓缩与改写共用这条装配线，三个不变量收拢一处：流式隔离、轻模型选择、
+    usage 取回——改公共行为只改这里。
+    函数内构建（每次调用新建）：设置读取与测试替换都走 _make_llm，
+    与检索层 lazy import 的隔离思路一致。
+    bind(stream=False)：BaseChatModel 的显式短路（kwargs 里带 stream 优先判定）——
+    LangGraph 流式执行时节点内 Runnable 经 contextvar 继承图的流式回调，
+    不压住的话查询理解会被路由进 _stream，其 token 泄漏进 SSE 答案流。
+    """
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", system_prompt),
+        ("human", user_prompt),
+    ])
+    return prompt | _make_llm(settings.REWRITE_MODEL).bind(stream=False) | _pick_response
+
+def _condense_chain():
+    """多轮浓缩链：追问 + 历史 → 独立检索式（多轮指代消解）。"""
+    return _query_chain(CONDENSE_SYSTEM_PROMPT, CONDENSE_USER_PROMPT)
+
+def _rewrite_chain():
+    """补救改写链：弱检索查询 → 术语化重写（同义扩展 + 去泛词）。"""
+    return _query_chain(REWRITE_SYSTEM_PROMPT, REWRITE_USER_PROMPT)
+
+def _prepare_query(state: QAState) -> dict:
+    """查询理解第一跳（批次七）：多轮浓缩（指代消解），单轮直通零调用。
+
+    - history 非空且开关开 → LCEL 浓缩链（REWRITE_MODEL，1 次调用）：
+      "第二点展开说说"这类指代追问按字面检索必然跑偏，先浓缩成独立检索式
+    - 单轮 / 开关关 → 直通，零额外调用（成本有界的第一层）
+    - 浓缩失败（LLM 异常/空输出）→ 保留原问题继续（降级不阻断）
+    """
+    question = state["question"]
+    if not (settings.AGENTIC_REWRITE_ENABLED and state.get("history")):
+        return {"search_query": question, "rewrites": 0}
+    try:
+        out = _condense_chain().invoke({
+            "history": _format_history(state["history"]),
+            "question": question,
+        })
+        condensed, usage_md = out["text"], out["usage"]
+    except Exception as e:
+        logger.warning("查询浓缩失败，保留原问题继续: %s", e)
+        condensed, usage_md = "", None
+    search_query = condensed or question
+    applied = 1 if search_query != question else 0
+    if applied:
+        logger.info("多轮查询浓缩: %r -> %r", question[:50], search_query[:80],
+                    extra={"event": "query_condensed", "question": question[:50],
+                           "search_query": search_query[:80]})
+    return {"search_query": search_query, "rewrites": applied,
+            "usage": _merge_usage(state.get("usage"), usage_md)}
+
+def _grade(state: QAState) -> dict:
+    """检索质量评估（批次七）：启发式，不用 LLM。
+
+    - 空 results → 弱；有精排分且 max < 阈值 → 弱
+    - fail-open：精排降级时结果无 rerank_score——没有质量信号就不判弱，
+      不触发补救（每次补救 = 1 次 LLM + 1 次检索，错杀比漏掉贵）
+    - 开关关 → 不评估（kill switch = 批次六行为原样，信号也不产生）
+    """
+    if not settings.AGENTIC_REWRITE_ENABLED:
+        return {"weak_retrieval": False}
+    contexts = state.get("contexts") or []
+    scores = [c.get("rerank_score") for c in contexts]
+    present = [float(s) for s in scores if isinstance(s, (int, float))]
+    # 三档语义按序可读：空 → 弱；有分数且 max 低于阈值 → 弱；
+    # 无分数信号（精排降级 fail-open）→ 不判弱。bool() 显式包裹，状态契约是真 bool
+    weak = not contexts or (bool(present) and max(present) < settings.RETRIEVAL_GRADE_THRESHOLD)
+    if weak:
+        logger.info("弱检索判定", extra={"event": "weak_retrieval",
+                                     "hits": len(contexts),
+                                     "query": (state.get("search_query") or "")[:50]})
+    return {"weak_retrieval": weak}
+
+def _route_after_grade(state: QAState) -> str:
+    """条件边：弱检索且补救额度未用完 → rewrite，否则 generate。
+
+    开关关时 grade 恒返回 weak=False，本边恒走 generate——kill switch 语义由
+    grade 统一兜住，这里不再重复判开关。
+    """
+    if (state.get("weak_retrieval")
+            and state.get("rewrite_rounds", 0) < settings.REWRITE_MAX_ROUNDS):
+        return "rewrite"
+    return "generate"
+
+def _rewrite(state: QAState) -> dict:
+    """补救改写（批次七）：弱检索时把查询术语化重写（同义扩展 + 去泛词），再检索一轮。
+
+    攻批次六实测的三个短板：synonym 切片、跨语言 en 切片、全文通道泛词占坑。
+    改写失败 → 保留原查询再检索一轮（降级不阻断；轮次照常消耗）。
+    """
+    query = state.get("search_query") or state["question"]
+    try:
+        out = _rewrite_chain().invoke({"query": query})
+        rewritten, usage_md = out["text"], out["usage"]
+    except Exception as e:
+        logger.warning("查询改写失败，保留原查询继续: %s", e)
+        rewritten, usage_md = "", None
+    applied = 1 if rewritten and rewritten != query else 0
+    search_query = rewritten if applied else query
+    if applied:
+        logger.info("补救改写: %r -> %r", query[:50], search_query[:80],
+                    extra={"event": "query_rewritten",
+                           "round": state.get("rewrite_rounds", 0) + 1,
+                           "search_query": search_query[:80]})
+    return {"search_query": search_query,
+            "rewrite_rounds": state.get("rewrite_rounds", 0) + 1,
+            "rewrites": state.get("rewrites", 0) + applied,
+            "usage": _merge_usage(state.get("usage"), usage_md)}
 
 def _generate(state: QAState, config: RunnableConfig) -> dict:
     """生成节点：ChatModel 消息式调用。config 必须透传给模型——
     LangGraph 的 messages 流式模式靠 config 里的回调链收到 token。
+
+    提示词的 question 是用户原话（不是 search_query）——回答要对齐用户的问法；
+    指代消解由提示词规则 6 在生成层兜底。
 
     注入防线（批次四）：检索内容渲染进提示词前过机制层清洗——疑似指令片段
     包上〔疑似指令片段：…〕标记（提示词规则 9 与之配对），片段数进图状态。
@@ -238,11 +443,11 @@ def _generate(state: QAState, config: RunnableConfig) -> dict:
             "context_text": context_text,
             "answer": "知识库中没有相关内容。",
             "llm_error": "",
-            "usage": None,
+            "usage": state.get("usage"),     # 保留浓缩/改写的记账（覆盖语义下不能丢）
             "injection_flagged": 0,
         }
 
-    llm = _make_llm()
+    llm = _make_llm(settings.QA_MODEL)
     messages = [
         SystemMessage(content=QA_SYSTEM_PROMPT),
         HumanMessage(content=QA_USER_PROMPT.format(
@@ -258,12 +463,13 @@ def _generate(state: QAState, config: RunnableConfig) -> dict:
         if not answer.strip():
             # 空回答也是烧了 token 的——照记（降级但计费）
             return {"context_text": context_text, "llm_error": "LLM 返回了空回答",
-                    "usage": usage_md, "injection_flagged": flagged}
+                    "usage": _merge_usage(state.get("usage"), usage_md),
+                    "injection_flagged": flagged}
         return {
             "context_text": context_text,
             "answer": answer.strip(),
             "llm_error": "",
-            "usage": usage_md,
+            "usage": _merge_usage(state.get("usage"), usage_md),
             "injection_flagged": flagged,
         }
     except Exception as e:
@@ -298,13 +504,25 @@ def _build_answer(state: QAState) -> dict:
     return {"sources": sources}
 
 def build_graph():
-    """构建并编译问答图。返回 CompiledGraph（invoke/stream 双接口）。"""
+    """构建并编译问答图。返回 CompiledGraph（invoke/stream 双接口）。
+
+    批次七：ADR-003 预留的条件边触发器按计划启用——grade 弱检索且额度未用完
+    时回环 retrieve（REWRITE_MAX_ROUNDS 有界），控制流仍在代码里，
+    是受控 workflow 不是自由 agent 循环（升级自主工具序列另立 ADR）。
+    """
     g = StateGraph(QAState)
+    g.add_node("prepare_query", _prepare_query)
     g.add_node("retrieve", _retrieve)
+    g.add_node("grade", _grade)
+    g.add_node("rewrite", _rewrite)
     g.add_node("generate", _generate)
     g.add_node("build_answer", _build_answer)
-    g.add_edge(START, "retrieve")
-    g.add_edge("retrieve", "generate")
+    g.add_edge(START, "prepare_query")
+    g.add_edge("prepare_query", "retrieve")
+    g.add_edge("retrieve", "grade")
+    g.add_conditional_edges("grade", _route_after_grade,
+                            {"rewrite": "rewrite", "generate": "generate"})
+    g.add_edge("rewrite", "retrieve")
     g.add_edge("generate", "build_answer")
     g.add_edge("build_answer", END)
     return g.compile()
@@ -318,9 +536,13 @@ def ask(question: str, doc_name: str = "", top_k: int | None = None,
         "question": question,
         "doc_name": doc_name,
         "top_k": top_k or settings.SEARCH_TOP_K,
+        "search_query": "",
+        "contexts": [],
+        "rewrite_rounds": 0,
+        "rewrites": 0,
+        "weak_retrieval": False,
         "query_vector": query_vector,
         "history": history or [],
-        "contexts": [],
         "context_text": "",
         "answer": "",
         "sources": [],
@@ -339,10 +561,13 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
     真流式：LLM token 由 messages 模式从图内透出，到达即 yield。
     事件契约（api 层 SSE 客户端按此消费）：
       session   首个事件，带回 session_id（客户端续会话用）
-      retrieved 检索完成，带 contexts（客户端可先渲染引用来源）
-      delta     增量答案文本（顺序拼接即全量）
+      rewrite   查询理解改写了检索式（批次七；source=condense|corrective，带改写后
+                的 query——客户端可忽略；排障与前端展示"已优化检索词"用）
+      retrieved 检索完成，带 contexts——补救回环下可能出现多次，以最后一次为准
+      delta     增量答案文本（顺序拼接即全量；只含生成节点 token，查询理解的
+                message 事件被节点过滤掉，不进答案流）
       done      生成结束：全量 answer + sources + session_id + usage（批次二）
-                + injection_flagged（批次四）
+                + injection_flagged（批次四）+ rewrites / weak_retrieval（批次七）
       error     失败（之后不再有事件；批次四起带 injection_flagged 供计数）
     会话持久化与用量记账由 api 层在 done 事件后完成（agent 层不碰存储）。
     """
@@ -356,9 +581,13 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
             "question": question,
             "doc_name": doc_name,
             "top_k": top_k,
+            "search_query": "",
+            "contexts": [],
+            "rewrite_rounds": 0,
+            "rewrites": 0,
+            "weak_retrieval": False,
             "query_vector": query_vector,
             "history": history,
-            "contexts": [],
             "context_text": "",
             "answer": "",
             "sources": [],
@@ -374,22 +603,47 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
     sources: list[dict] = []
     usage: dict | None = None
     flagged = 0
+    weak = False
+    rewrites = 0
+    last_query = question
     try:
         for mode, payload in stream:
             if mode == "messages":
-                msg_chunk, _meta = payload
+                msg_chunk, meta = payload
+                # 只透出生成节点的 token：messages 模式对非流式 LLM 调用也会
+                # 发出完整 AIMessage（实测）——浓缩/改写的结果文本不得混进答案流
+                if (meta or {}).get("langgraph_node") != "generate":
+                    continue
                 text = msg_chunk.content if isinstance(msg_chunk.content, str) else ""
                 if text:
                     chunks.append(text)
                     yield {"type": "delta", "text": text}
             elif mode == "updates":
+                # 节点回传键均为契约字段（QAState），.get(键, 现值) 足够——
+                # 唯一例外是 generate 的 usage：None 表示本节点无更新，保留旧值
                 for node_name, update in payload.items():
-                    if node_name == "retrieve":
+                    if node_name == "prepare_query":
+                        rewrites = update.get("rewrites", 0)
+                        new_query = update.get("search_query") or question
+                        if new_query != question:
+                            last_query = new_query
+                            yield {"type": "rewrite", "source": "condense",
+                                   "query": new_query}
+                    elif node_name == "rewrite":
+                        rewrites = update.get("rewrites", rewrites)
+                        new_query = update.get("search_query") or last_query
+                        if new_query != last_query:
+                            last_query = new_query
+                            yield {"type": "rewrite", "source": "corrective",
+                                   "query": new_query}
+                    elif node_name == "grade":
+                        weak = update.get("weak_retrieval", False)
+                    elif node_name == "retrieve":
                         contexts = update.get("contexts", [])
                         yield {"type": "retrieved", "contexts": contexts}
                     elif node_name == "generate":
-                        usage = update.get("usage") or usage
-                        flagged = update.get("injection_flagged", 0) or 0
+                        usage = update.get("usage") or usage          # None = 无更新，保留旧值
+                        flagged = update.get("injection_flagged", 0)
                         llm_error = update.get("llm_error", "")
                         if llm_error:
                             yield {"type": "error", "detail": llm_error,
@@ -410,4 +664,5 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
     logger.info("流式答案组装完成: 引用 %s 个来源", len(sources),
                 extra={"cited": [s["ref"] for s in sources]})
     yield {"type": "done", "answer": answer, "sources": sources,
-           "session_id": session_id, "usage": usage, "injection_flagged": flagged}
+           "session_id": session_id, "usage": usage, "injection_flagged": flagged,
+           "rewrites": rewrites, "weak_retrieval": weak}

@@ -18,8 +18,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     """DocMind 全局配置。字段名 = 环境变量名 = .env 的键名。"""
 
-    # ---- 模型服务（外部密钥）----
+    # ---- 模型服务（外部密钥 + 模型选型）----
     DASHSCOPE_API_KEY: SecretStr = SecretStr("")       # .env 里有值则覆盖
+    # 模型名一律走配置不写死——qwen-turbo 2026-10 下线事故的教训。
+    # 端点约束（批次七探针实测）：现役 qwen 3.6/3.7/3.8 代全部只支持多模态端点，
+    # 文本 Generation 端点报 InvalidParameter url error；调用形态见 agent.graph。
+    # 价格（元/百万 token）：qwen3.7-plus 2/8、qwen3.7-flash 0.2/0.8、
+    # qwen3.7-max 12/36；qwen-max 2.4/9.6（旧线，约 2027-03 下线）
+    QA_MODEL: str = "qwen3.7-plus"          # 主力模型：生成 + 忠实度 judge
+    REWRITE_MODEL: str = "qwen3.7-flash"    # 浓缩/改写轻模型（成本分层：轻任务用便宜快模型）
 
     # ---- 数据库（占位符默认值：.env 加载后必被覆盖）----
     DATABASE_URL: str = "postgresql://docmind:***@localhost:15432/docmind"
@@ -47,6 +54,11 @@ class Settings(BaseSettings):
     # ---- 混合检索（批次六：向量 + PG 全文 RRF）----
     HYBRID_ENABLED: bool = True             # 混合召回总开关（kill switch：怀疑全文通道拖累即关，回纯向量）
     FULLTEXT_K: int = Field(10, ge=1)       # 全文通道召回宽度（RRF 融合池另一半）
+
+    # ---- 查询理解（批次七：condense + grade + rewrite）----
+    AGENTIC_REWRITE_ENABLED: bool = True    # 查询理解总开关（kill switch：关 = 批次六行为原样，评估/计数都不产生）
+    REWRITE_MAX_ROUNDS: int = Field(1, ge=0)  # 补救改写轮数上限（0 = 只浓缩不补救；有界是成本底线）
+    RETRIEVAL_GRADE_THRESHOLD: float = Field(0.35, ge=0, le=1)  # 弱检索判定阈值（精排分；批次六实测金块 0.63 vs 噪声 0.19-0.30 的分界）
 
     # ---- 多轮对话（分层记忆装配参数）----
     CHAT_RECENT_TURNS: int = 2  # 短窗轮数：最近 N 轮原文无条件进提示词
