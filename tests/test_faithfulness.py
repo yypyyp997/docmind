@@ -2,6 +2,8 @@
 
 批次八：元陈述豁免（gs-041 教训）——judge 曾把"知识库中没有相关内容"判成
 编造断言；规则 4 显式豁免覆盖范围说明，真实调用用例固化该边界。
+批次九：judge 调用锁定 temperature=0（判定可复现，与仲裁链同款）——mock 契约
+用例固化参数传递，不烧额度；真实调用用例不变。
 """
 
 import pytest
@@ -46,3 +48,19 @@ def test_missing_key_contract(monkeypatch):
     monkeypatch.setattr(settings, "DASHSCOPE_API_KEY", SecretStr(""))
     result = judge_faithfulness("q", "c", "a")
     assert result["faithful"] is None
+
+def test_judge_temperature_locked():
+    """批次九（mock 契约，不烧额度）：judge 调用锁定 temperature=0——判定可复现。
+
+    gs-048 探针：默认温度下同一输入判定会翻转（[True, False, False]），
+    评估尺子必须锁采样——与仲裁链同款（temperature=0）。"""
+    from unittest.mock import MagicMock, patch
+
+    fake = MagicMock()
+    fake.status_code = 200
+    fake.output.choices = [MagicMock(message=MagicMock(
+        content=[{"text": '{"faithful": true, "unsupported_claims": []}'}]))]
+    with patch("dashscope.MultiModalConversation.call", return_value=fake) as mock_call:
+        result = judge_faithfulness("q", "c", "a")
+    assert result["faithful"] is True
+    assert mock_call.call_args.kwargs["temperature"] == 0

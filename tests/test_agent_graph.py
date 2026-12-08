@@ -21,6 +21,11 @@
   {"answerable": bool, "reason": str}；调用序中仲裁与浓缩/改写同为非流式
 - grade_basis 是「最终一次 grade」的判定依据——补救回环后会被二轮判定覆盖，
   断言以终态为准
+
+批次九（判定可复现性）mock 约定：
+- 仲裁调用锁定 temperature=0（payload 断言）；生成调用不带温度键（端点默认）
+  ——判定与生成的采样策略分层由专属用例固化（gs-048 探针：默认温度下
+  同一输入三次判定 [True, False, False]，评估尺子带采样噪声）
 """
 from unittest.mock import patch, MagicMock
 
@@ -294,6 +299,25 @@ class TestRetrievalGrade:
         arbiter_prompt = mock_llm_call.call_args_list[0].kwargs["messages"][0]["content"][0]["text"]
         assert "深蹲时膝盖与脚尖方向一致" in arbiter_prompt          # 仲裁看到了检索内容
         assert "深蹲要注意什么" in arbiter_prompt
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_arbiter_call_locked_temperature_generate_default(self, mock_search, mock_llm_call):
+        """批次九：仲裁调用锁定 temperature=0（判定可复现），生成调用不带温度键。
+
+        gs-048 探针实测：默认温度下同一输入三次判定 [True, False, False]——
+        评估尺子带采样噪声。判定类锁 0，生成类保持端点默认（采样策略分层）。"""
+        mock_search.return_value = _scored(CTX, 0.3)
+        mock_llm_call.side_effect = [
+            _arbiter(True),                                         # 第 1 次：仲裁
+            _mock_llm("膝盖对准脚尖 [1]。"),                         # 第 2 次：生成
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert result["grade_basis"] == "arbiter:answerable"
+        arbiter_kwargs = mock_llm_call.call_args_list[0].kwargs
+        assert arbiter_kwargs["temperature"] == 0                   # 仲裁锁温（判定可复现）
+        assert "temperature" not in mock_llm_call.call_args_list[1].kwargs  # 生成不锁（端点默认）
 
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")

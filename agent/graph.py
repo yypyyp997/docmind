@@ -63,6 +63,12 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
 - 精排引擎三态（RERANK_ENGINE=api|local|auto，ADR-006）：API 单点的降级路径
   是本地 cross-encoder（retrieval/local_reranker），精排失败计数+日志可观测
 - 浓缩/改写提示词补锚词保留规则（gs-070：浓缩丢了 FastAPI 主体词，金块够不着）
+
+批次九（判定可复现性，ADR-005 修订记录）：
+- 仲裁链锁定 temperature=0（_query_chain/_make_llm/_QwenChatModel 三层透传）——
+  判定类 LLM 调用锁采样：gs-048 探针实测，默认温度下同一输入三次判定
+  [True, False, False]，评估尺子与线上行为都不可复现。生成类调用（浓缩/改写/
+  问答生成）保持端点默认不动——判定与生成的采样策略分层，也不给检索链路引入新变量
 """
 import json
 import re
@@ -224,10 +230,14 @@ class _QwenChatModel(BaseChatModel):
 
     用量（批次二）：两种形态都把 dashscope usage 归一化后挂到消息的
     usage_metadata 上（非流式挂 AIMessage，流式挂末帧 AIMessageChunk）。
+
+    采样（批次九）：temperature 可选字段——判定类调用（仲裁）构造时锁 0，
+    经 _payload 透传端点；None = 不携带该参数，端点默认（生成类不动）。
     """
 
     model_name: str = ""             # 构造时必传；_make_llm 统一解析 settings 默认
     api_key: str = ""
+    temperature: float | None = None  # 判定类调用锁 0（批次九）；None = 端点默认（生成类不动）
 
     @property
     def _llm_type(self) -> str:
@@ -251,6 +261,9 @@ class _QwenChatModel(BaseChatModel):
             request_timeout=settings.LLM_TIMEOUT_SECONDS,
             enable_thinking=False,
         )
+        if self.temperature is not None:
+            # 判定类锁温透传（批次九）：只在显式设置时携带，生成类载荷保持原样
+            payload["temperature"] = self.temperature
         if stream:
             payload.update(stream=True, incremental_output=True)
         return payload
@@ -311,22 +324,26 @@ class _QwenChatModel(BaseChatModel):
                 yield ChatGenerationChunk(message=AIMessageChunk(
                     content=delta, usage_metadata=usage_md))
 
-def _make_llm(model_name: str | None = None) -> _QwenChatModel:
+def _make_llm(model_name: str | None = None,
+              temperature: float | None = None) -> _QwenChatModel:
     """构造聊天模型实例（独立函数：测试替换点）。
 
     不传 → 主力（settings.QA_MODEL）；浓缩/改写显式传 REWRITE_MODEL——
     成本分层，模型名一律走配置（qwen-turbo 下线事故后不再写死）。
+    temperature：判定类调用（仲裁）传 0 锁采样（批次九）；生成类不传（端点默认）。
     """
     return _QwenChatModel(
         model_name=model_name or settings.QA_MODEL,
         api_key=settings.DASHSCOPE_API_KEY.get_secret_value(),
+        temperature=temperature,
     )
 
-def _query_chain(system_prompt: str, user_prompt: str):
+def _query_chain(system_prompt: str, user_prompt: str,
+                 temperature: float | None = None):
     """查询理解链工厂（LCEL）：prompt | 轻模型（强制非流式）| 取文本+usage。
 
-    浓缩/改写/仲裁共用这条装配线，三个不变量收拢一处：流式隔离、轻模型选择、
-    usage 取回——改公共行为只改这里。
+    浓缩/改写/仲裁共用这条装配线，四个不变量收拢一处：流式隔离、轻模型选择、
+    usage 取回、判定锁温（temperature 只由仲裁传入，批次九）——改公共行为只改这里。
     函数内构建（每次调用新建）：设置读取与测试替换都走 _make_llm，
     与检索层 lazy import 的隔离思路一致。
     bind(stream=False)：BaseChatModel 的显式短路（kwargs 里带 stream 优先判定）——
@@ -337,7 +354,9 @@ def _query_chain(system_prompt: str, user_prompt: str):
         ("system", system_prompt),
         ("human", user_prompt),
     ])
-    return prompt | _make_llm(settings.REWRITE_MODEL).bind(stream=False) | _pick_response
+    return (prompt
+            | _make_llm(settings.REWRITE_MODEL, temperature=temperature).bind(stream=False)
+            | _pick_response)
 
 def _condense_chain():
     """多轮浓缩链：追问 + 历史 → 独立检索式（多轮指代消解）。"""
@@ -348,8 +367,11 @@ def _rewrite_chain():
     return _query_chain(REWRITE_SYSTEM_PROMPT, REWRITE_USER_PROMPT)
 
 def _arbiter_chain():
-    """检索质量仲裁链（批次八）：边缘带分数的可回答性判定（轻模型，1 次调用）。"""
-    return _query_chain(ARBITER_SYSTEM_PROMPT, ARBITER_USER_PROMPT)
+    """检索质量仲裁链（批次八）：边缘带分数的可回答性判定（轻模型，1 次调用）。
+
+    批次九：temperature=0——判定可复现（gs-048 探针：默认温度下同一输入三次
+    判定 [True, False, False]，评估尺子带采样噪声）。"""
+    return _query_chain(ARBITER_SYSTEM_PROMPT, ARBITER_USER_PROMPT, temperature=0.0)
 
 def _arbiter_answerable(question: str, contexts: list[dict]) -> tuple[bool | None, dict | None]:
     """边缘带仲裁（批次八）：这批检索切片能否回答该查询？
