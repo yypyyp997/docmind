@@ -6,13 +6,21 @@
 - 只测 LangGraph 的编排契约：节点串联、条件边回环、状态传递、引用解析、降级路径
 
 批次七（查询理解）mock 约定：
-- ask() 路径 dashscope 按「调用序」分流（side_effect 列表 = 执行顺序：浓缩/改写
-  在前、生成在后）；流式用 kwargs.get("stream") 分流——只有生成走 _stream，
-  浓缩/改写恒为非流式 _generate（无流式回调，不进 messages 事件流）
+- ask() 路径 dashscope 按「调用序」分流（side_effect 列表 = 执行顺序：浓缩/仲裁/
+  改写在前、生成在后）；流式用 kwargs.get("stream") 分流——只有生成走 _stream，
+  查询理解恒为非流式 _generate（无流式回调，不进 messages 事件流）
 - 失败注入用 Exception("... down")：不命中瞬时故障标记 → 不重试，直接走降级
   分支（不会放大调用次数，与 call_with_retry 的故障分类契约一致）
 - 契约变化点：检索空 → grade 判弱 → 触发一次补救改写。原「完全不调 LLM」
   变为「生成调用为零、改写调用一次」——两个空检索用例按新契约更新
+
+批次八（检索质量仲裁）mock 约定：
+- grade 两级信号：分数带夹具按边界留余量选值（0.05=fast_fail、0.3=边缘带、
+  0.9=fast_pass），避免依赖 settings 默认值的边界比较
+- 边缘带触发仲裁响应替身 _arbiter(answerable)：JSON 契约
+  {"answerable": bool, "reason": str}；调用序中仲裁与浓缩/改写同为非流式
+- grade_basis 是「最终一次 grade」的判定依据——补救回环后会被二轮判定覆盖，
+  断言以终态为准
 """
 from unittest.mock import patch, MagicMock
 
@@ -33,7 +41,7 @@ _HISTORY = [
 ]
 
 def _scored(ctxs: list[dict], score: float) -> list[dict]:
-    """给检索结果统一打精排分（grade 启发式的输入）。"""
+    """给检索结果统一打精排分（grade 快速通道/边缘带的输入）。"""
     return [{**c, "rerank_score": score} for c in ctxs]
 
 def _mock_llm(text: str, usage=None):
@@ -45,6 +53,11 @@ def _mock_llm(text: str, usage=None):
     resp.output.choices = [MagicMock(message=MagicMock(content=[{"text": text}]))]
     resp.usage = usage
     return resp
+
+def _arbiter(answerable: bool, usage=None):
+    """仲裁响应替身（批次八）：输出契约 {"answerable": bool, "reason": str}。"""
+    return _mock_llm('{"answerable": %s, "reason": "判定理由"}'
+                     % ("true" if answerable else "false"), usage=usage)
 
 ### --- 用例 ---
 
@@ -73,6 +86,7 @@ class TestAskFlow:
         assert result["sources"][0]["page"] == 12
         assert result["rewrites"] == 0                  # 单轮直通：无浓缩无补救
         assert result["weak_retrieval"] is False        # 无精排分 → fail-open 不判弱
+        assert result["grade_basis"] == "no_score_fail_open"   # 判定依据可追溯（批次八）
 
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
@@ -90,6 +104,7 @@ class TestAskFlow:
         assert result["sources"] == []
         assert result["rewrites"] == 0
         assert result["weak_retrieval"] is True                    # 两轮都空，残差可见
+        assert result["grade_basis"] == "empty"                    # 空检索快速通道（不吃 LLM）
         assert mock_llm_call.call_count == 1                       # 只有改写调用
         assert mock_llm_call.call_args.kwargs["model"] == settings.REWRITE_MODEL
         assert mock_search.call_count == 2                         # 初检 + 补救一轮
@@ -145,8 +160,12 @@ class TestQueryUnderstanding:
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_ask_weak_retrieval_triggers_rewrite_and_merge(self, mock_search, mock_llm_call):
-        """弱检索补救：低精排分 → grade 判弱 → 改写重检索 → 两轮按 chunk 合并取优。"""
-        mock_search.side_effect = [_scored(CTX, 0.1), _scored(CTX, 0.9)]
+        """弱检索补救：深度噪声分（fast_fail）→ 改写重检索 → 后轮优先合并（批次八）。
+
+        0.05 < GRADE_EDGE_LOW：快速否决不吃 LLM；二轮 0.9 fast_pass。
+        合并契约（批次八）：后轮拥有槽位——同 chunk 保留后轮条目（分数与最终查询对应）。
+        """
+        mock_search.side_effect = [_scored(CTX, 0.05), _scored(CTX, 0.9)]
         mock_llm_call.side_effect = [
             _mock_llm("深蹲 膝盖 保护 要点"),                        # 第 1 次：补救改写
             _mock_llm("膝盖对准脚尖 [1]。\n来源: [1]"),              # 第 2 次：生成
@@ -157,25 +176,30 @@ class TestQueryUnderstanding:
         assert mock_search.call_args_list[0].args[0] == "深蹲要注意什么？"
         assert mock_search.call_args_list[1].args[0] == "深蹲 膝盖 保护 要点"
         assert len(result["contexts"]) == 2                         # 同 chunk 去重，不叠加
-        assert result["contexts"][0]["rerank_score"] == 0.9         # 两轮取优
+        assert result["contexts"][0]["rerank_score"] == 0.9         # 后轮条目（不再取优）
         assert result["weak_retrieval"] is False
+        assert result["grade_basis"] == "fast_pass"                 # 终态判定依据（二轮）
         assert result["rewrites"] == 1
         assert result["rewrite_rounds"] == 1
 
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_ask_rewrite_round_bounded(self, mock_search, mock_llm_call, monkeypatch):
-        """轮数有界：两轮都低分 → 恰好初检 + 1 次补救，不再回环；弱信号保留可见。"""
+        """轮数有界：两轮都判弱（边缘带仲裁都答"不能"）→ 恰好初检 + 1 次补救；
+        弱信号保留可见，grade_basis = 二轮判定依据。"""
         monkeypatch.setattr(settings, "REWRITE_MAX_ROUNDS", 1)
-        mock_search.side_effect = [_scored(CTX, 0.1), _scored(CTX, 0.2)]
+        mock_search.side_effect = [_scored(CTX, 0.3), _scored(CTX, 0.3)]
         mock_llm_call.side_effect = [
-            _mock_llm("深蹲 膝盖 保护 要点"),
-            _mock_llm("膝盖对准脚尖 [1]。"),
+            _arbiter(False),                                        # 一轮仲裁：不能回答
+            _mock_llm("深蹲 膝盖 保护 要点"),                        # 补救改写
+            _arbiter(False),                                        # 二轮仲裁：仍不能
+            _mock_llm("膝盖对准脚尖 [1]。"),                         # 生成
         ]
         from agent.graph import ask
         result = ask("深蹲要注意什么？")
         assert mock_search.call_count == 2
         assert result["weak_retrieval"] is True                     # 两轮都弱 → 残差透出
+        assert result["grade_basis"] == "arbiter:insufficient"
         assert result["rewrite_rounds"] == 1
         assert result["rewrites"] == 1
         assert result["answer"] == "膝盖对准脚尖 [1]。"
@@ -184,7 +208,7 @@ class TestQueryUnderstanding:
     @patch("retrieval.searcher.search_with_rerank")
     def test_ask_rewrite_llm_failure_keeps_original_query(self, mock_search, mock_llm_call):
         """改写失败：保留原查询再检索一轮（轮次照耗、不计改写），问答不阻断。"""
-        mock_search.side_effect = [_scored(CTX, 0.1), _scored(CTX, 0.9)]
+        mock_search.side_effect = [_scored(CTX, 0.05), _scored(CTX, 0.9)]
         mock_llm_call.side_effect = [
             Exception("rewrite down"),                              # 非瞬时 → 不重试
             _mock_llm("膝盖对准脚尖 [1]。\n来源: [1]"),
@@ -203,7 +227,7 @@ class TestQueryUnderstanding:
                                                           monkeypatch):
         """kill switch：开关关 + 有历史 → 零浓缩；grade 不评估（低分也不触发补救）。"""
         monkeypatch.setattr(settings, "AGENTIC_REWRITE_ENABLED", False)
-        mock_search.return_value = _scored(CTX, 0.1)                # 低分：开关关时不评估
+        mock_search.return_value = _scored(CTX, 0.05)               # 低分：开关关时不评估
         mock_llm_call.return_value = _mock_llm("膝盖对准脚尖 [1]。\n来源: [1]")
         from agent.graph import ask
         result = ask("深蹲要注意什么？", history=_HISTORY)
@@ -211,6 +235,7 @@ class TestQueryUnderstanding:
         assert mock_search.call_args.args[0] == "深蹲要注意什么？"   # 历史不进检索
         assert mock_llm_call.call_count == 1                        # 仅生成
         assert result["weak_retrieval"] is False
+        assert result["grade_basis"] == ""                          # 未评估 → 无判定依据
         assert result["rewrites"] == 0
 
     @patch("dashscope.MultiModalConversation.call")
@@ -244,6 +269,104 @@ class TestQueryUnderstanding:
         result = ask("那第二点展开说说", history=_HISTORY)
         assert result["usage"] == {"input_tokens": 110, "output_tokens": 55,
                                    "total_tokens": 165}
+
+class TestRetrievalGrade:
+    """批次八：两级检索质量评估（快速通道 + 边缘带 LLM 仲裁，ADR-005）。"""
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_edge_band_arbiter_answerable_blocks_rewrite(self, mock_search, mock_llm_call):
+        """边缘带 + 仲裁"能回答"→ 不改写（gs-041 回归守卫：金块在场但分数低，
+        批次七阈值把它误判弱，改写反而把金块挤出 top3）。"""
+        mock_search.return_value = _scored(CTX, 0.3)
+        mock_llm_call.side_effect = [
+            _arbiter(True),                                         # 第 1 次：仲裁
+            _mock_llm("膝盖对准脚尖 [1]。\n来源: [1]"),              # 第 2 次：生成
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert mock_search.call_count == 1                          # 无补救回环
+        assert result["rewrites"] == 0
+        assert result["weak_retrieval"] is False
+        assert result["grade_basis"] == "arbiter:answerable"
+        assert mock_llm_call.call_count == 2                        # 仲裁 + 生成
+        assert mock_llm_call.call_args_list[0].kwargs["model"] == settings.REWRITE_MODEL
+        arbiter_prompt = mock_llm_call.call_args_list[0].kwargs["messages"][0]["content"][0]["text"]
+        assert "深蹲时膝盖与脚尖方向一致" in arbiter_prompt          # 仲裁看到了检索内容
+        assert "深蹲要注意什么" in arbiter_prompt
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_edge_band_arbiter_insufficient_triggers_rewrite(self, mock_search, mock_llm_call):
+        """边缘带 + 仲裁"不能回答"→ 改写补救；仲裁 token 照记（合并账本）。"""
+        mock_search.side_effect = [_scored(CTX, 0.3), _scored(CTX, 0.9)]
+        mock_llm_call.side_effect = [
+            _arbiter(False, usage=MagicMock(input_tokens=10, output_tokens=5)),
+            _mock_llm("深蹲 膝盖 保护 要点"),
+            _mock_llm("膝盖对准脚尖 [1]。",
+                      usage=MagicMock(input_tokens=100, output_tokens=50)),
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert mock_search.call_count == 2
+        assert mock_llm_call.call_count == 3                        # 仲裁 + 改写 + 生成
+        assert result["rewrites"] == 1
+        assert result["weak_retrieval"] is False
+        assert result["grade_basis"] == "fast_pass"                 # 终态 = 二轮判定（0.9 快速通过）
+        assert result["usage"] == {"input_tokens": 110, "output_tokens": 55,
+                                   "total_tokens": 165}             # 仲裁 + 生成合并记账
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_fast_pass_skips_arbiter(self, mock_search, mock_llm_call):
+        """高分快速通道：max ≥ GRADE_PASS_HIGH → 不判弱且不吃仲裁调用。"""
+        mock_search.return_value = _scored(CTX, 0.9)
+        mock_llm_call.return_value = _mock_llm("膝盖对准脚尖 [1]。")
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert mock_search.call_count == 1
+        assert mock_llm_call.call_count == 1                        # 仅生成，仲裁零调用
+        assert result["weak_retrieval"] is False
+        assert result["grade_basis"] == "fast_pass"
+        assert result["rewrites"] == 0
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_arbiter_failure_falls_back_to_threshold(self, mock_search, mock_llm_call):
+        """仲裁失败回退批次七阈值语义（已知基线，不新造行为）：0.3 < 0.35 → 判弱。
+        两轮仲裁都失败 → 终态 grade_basis 可追溯（arbiter_error_fallback）。"""
+        mock_search.side_effect = [_scored(CTX, 0.3), _scored(CTX, 0.3)]
+        mock_llm_call.side_effect = [
+            Exception("arbiter down"),                              # 一轮仲裁失败
+            _mock_llm("深蹲 膝盖 保护 要点"),                        # 补救改写
+            Exception("arbiter down"),                              # 二轮仲裁失败
+            _mock_llm("膝盖对准脚尖 [1]。"),                         # 生成
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert mock_search.call_count == 2
+        assert mock_llm_call.call_count == 4
+        assert result["weak_retrieval"] is True                     # 阈值回退判定 0.3 < 0.35
+        assert result["grade_basis"] == "arbiter_error_fallback"
+        assert result["rewrite_rounds"] == 1
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_arbiter_switch_off_uses_threshold(self, mock_search, mock_llm_call, monkeypatch):
+        """仲裁开关关：边缘带回批次七纯阈值判定（0.3 < 0.35 → 判弱补救），
+        快速通道不受影响（0.9 照样 fast_pass）——A/B 归因的对照形态。"""
+        monkeypatch.setattr(settings, "GRADE_ARBITER_ENABLED", False)
+        mock_search.side_effect = [_scored(CTX, 0.3), _scored(CTX, 0.9)]
+        mock_llm_call.side_effect = [
+            _mock_llm("深蹲 膝盖 保护 要点"),                        # 补救改写（无仲裁调用）
+            _mock_llm("膝盖对准脚尖 [1]。"),                         # 生成
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert mock_llm_call.call_count == 2                        # 改写 + 生成，仲裁零调用
+        assert result["rewrites"] == 1
+        assert result["weak_retrieval"] is False
+        assert result["grade_basis"] == "fast_pass"                 # 二轮 0.9 快速通道
 
 class TestMultiTurn:
     @patch("dashscope.MultiModalConversation.call")
@@ -292,6 +415,7 @@ class TestAskStream:
         done = events[-1]
         assert deltas == done["answer"] == "深蹲时膝盖对准脚尖 [1]。"
         assert done["sources"][0]["ref"] == 1              # 引用解析与图路径同源
+        assert done["grade_basis"] == "no_score_fail_open" # 判定依据进 done（批次八）
 
     def test_stream_session_event_first(self):
         events = self._stream(session_id="sess-1")
@@ -308,6 +432,7 @@ class TestAskStream:
         assert [e["type"] for e in events] == ["session", "retrieved", "retrieved", "delta", "done"]
         assert "知识库中没有相关内容。" in events[-2]["text"]
         assert events[-1]["weak_retrieval"] is True
+        assert events[-1]["grade_basis"] == "empty"
         assert events[-1]["rewrites"] == 0
 
     def test_stream_llm_error_yields_error_event(self):
@@ -326,12 +451,12 @@ class TestAskStream:
 
     def test_stream_rewrite_event_contract(self):
         """批次七事件契约：rewrite（source=condense|corrective）在对应 retrieved 前；
-        补救回环下 retrieved 多次；done 带 rewrites / weak_retrieval。
-        回归守卫：浓缩/改写链已 bind(stream=False)——其 token 不得混进 delta
+        补救回环下 retrieved 多次；done 带 rewrites / weak_retrieval / grade_basis。
+        回归守卫：浓缩/改写/仲裁链已 bind(stream=False)——其 token 不得混进 delta
         （泄漏时 delta 会先于 rewrite 事件出现，序列断言先炸）。"""
         with patch("dashscope.MultiModalConversation.call") as mock_llm, \
              patch("retrieval.searcher.search_with_rerank") as mock_search:
-            mock_search.side_effect = [_scored(CTX, 0.1), _scored(CTX, 0.9)]
+            mock_search.side_effect = [_scored(CTX, 0.05), _scored(CTX, 0.9)]
             seq = {"n": 0}
 
             def fake_llm(*args, **kwargs):
@@ -353,5 +478,6 @@ class TestAskStream:
         done = events[-1]
         assert done["rewrites"] == 2                            # 浓缩 + 补救
         assert done["weak_retrieval"] is False
+        assert done["grade_basis"] == "fast_pass"               # 二轮 0.9 快速通道
         assert done["answer"] == "膝盖对准脚尖，循序渐进 [1]。"   # 全量 = 生成 token，无浓缩/改写文本混入
         assert "".join(e["text"] for e in events if e["type"] == "delta") == done["answer"]

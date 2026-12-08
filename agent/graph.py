@@ -34,11 +34,10 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
 - 多轮浓缩（condense）：历史只进生成提示词不进检索是缺口——"第二点展开说说"
   按字面检索必然跑偏。prepare_query 用 LCEL 子链（prompt | 轻模型 | 取响应）把
   追问+历史浓缩成独立检索式；单轮直通零调用
-- 弱检索补救（grade + rewrite）：启发式评估（空结果或精排分低于阈值，不用 LLM；
-  fail-open——精排降级无分数信号就不判弱），弱则改写重检索，两轮结果按 chunk
-  去重取优合并（不加 rerank 调用）；REWRITE_MAX_ROUNDS 有界
+- 弱检索补救（grade + rewrite）：启发式评估判弱则改写重检索，两轮结果在结果层
+  合并（不加 rerank 调用）；REWRITE_MAX_ROUNDS 有界
 - 成本三件套：AGENTIC_REWRITE_ENABLED（kill switch，关 = 批次六行为原样）
-  + REWRITE_MAX_ROUNDS=1 + REWRITE_MODEL 轻模型（qwen3.8-flash，成本分层；
+  + REWRITE_MAX_ROUNDS=1 + REWRITE_MODEL 轻模型（成本分层；
   模型名全走 settings 配置——qwen-turbo 下线事故后不再写死在代码里）
 - 降级方向：浓缩/改写失败保留原查询继续，绝不阻断问答主链路
 - 检索用 search_query（浓缩/改写后），生成提示词仍用 question 原话——
@@ -49,7 +48,23 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
   也路由进 _stream；② ask_stream 只透出 langgraph_node=generate 的 message 事件——
   messages 模式对非流式 LLM 调用也会发出完整 AIMessage（实测），不过滤会把
   浓缩/改写文本漏进 SSE 答案流（测试实锤后修复）
+
+批次八（检索质量仲裁，ADR-005/006）：
+- grade 两级信号：快速通道（零 LLM：空→弱 / max≥上限→好 / max<下限→弱 /
+  无精排分→fail-open 不判弱）+ 边缘带 LLM 仲裁（"这批切片能否回答问题"，
+  REWRITE_MODEL 1 次调用，失败回退批次七阈值语义）。批次七诊断：max 精排分与
+  金块是否在场几乎无关（在场最低 0.153 / 缺席最高 0.665），单一阈值假阳:真弱 =
+  24:4——分数只配做带宽信号，判定交仲裁
+- grade_basis 全链路透出（JSON 响应 / done 事件 / 评估存档）：判弱/不判弱的
+  依据可追溯——批次七诊断被迫离线重跑 72 条的直接教训
+- 补救合并改后轮优先（retrieval.hybrid.merge_contexts）：rerank_score 跨查询
+  不可比，批次七的"分数取优"曾把二轮 rank3 金块挤出（gs-069）
+- 仲裁提示词渲染前过 sanitize_context（批次四原则延伸：提示词渲染点即清洗点）
+- 精排引擎三态（RERANK_ENGINE=api|local|auto，ADR-006）：API 单点的降级路径
+  是本地 cross-encoder（retrieval/local_reranker），精排失败计数+日志可观测
+- 浓缩/改写提示词补锚词保留规则（gs-070：浓缩丢了 FastAPI 主体词，金块够不着）
 """
+import json
 import re
 from typing import TypedDict
 
@@ -61,6 +76,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, START, END
 
 from agent.prompts.qa_prompt import QA_SYSTEM_PROMPT, QA_USER_PROMPT
+from agent.prompts.grade_prompt import ARBITER_SYSTEM_PROMPT, ARBITER_USER_PROMPT
 from agent.prompts.rewrite_prompt import (
     CONDENSE_SYSTEM_PROMPT, CONDENSE_USER_PROMPT,
     REWRITE_SYSTEM_PROMPT, REWRITE_USER_PROMPT,
@@ -82,13 +98,16 @@ class QAState(TypedDict):
     rewrite_rounds: int              # 已执行的补救改写轮数（批次七，有界）
     rewrites: int                    # 已应用的查询改写次数（浓缩+补救，批次七，api 层计数用）
     weak_retrieval: bool             # 最终检索是否仍判弱（质量残差信号，批次七）
+    grade_basis: str                 # 最终检索的判定依据（批次八：empty/fast_pass/fast_fail/
+                                     # threshold/arbiter:answerable/arbiter:insufficient/
+                                     # arbiter_error_fallback/no_score_fail_open；kill switch 关 = ""）
     query_vector: list[float] | None  # 问题向量（复用：知识库检索 + 会话召回；改写后的新查询重新向量化）
     history: list[dict]              # 装配好的对话历史 [{"role","content"}]
     context_text: str                # 编号后的检索内容文本（已清洗）
     answer: str                      # LLM 生成的答案原文
     sources: list[dict]              # 溯源结构（引用解析结果）
     llm_error: str                   # LLM 调用失败信息（空 = 成功）
-    usage: dict | None               # 本轮全部 LLM 调用的 token 用量累计（生成+浓缩+改写，批次七起合并记账）
+    usage: dict | None               # 本轮全部 LLM 调用的 token 用量累计（生成+浓缩+改写+仲裁，批次七起合并记账）
     injection_flagged: int           # 本轮检索内容中被清洗机制标记的疑似指令片段数（批次四）
 
 def _retrieve(state: QAState) -> dict:
@@ -98,7 +117,8 @@ def _retrieve(state: QAState) -> dict:
     生成提示词仍用 question 原话（回答要对齐用户的问法）。
     向量复用：查询未被改写时复用外部传入的问题向量（零额外调用）；
     改写后的新查询语义已变，必须重新向量化（传 None 让 searcher 现算）。
-    第二轮（补救后）与第一轮结果合并：按 chunk 去重、精排分取优、上限 top_k。
+    第二轮（补救后）与第一轮结果合并：后轮优先（批次八，ADR-005）——
+    rerank_score 跨查询不可比，不再按分数取优（gs-069 教训）。
     """
     from retrieval.searcher import search_with_rerank
 
@@ -123,6 +143,7 @@ def _format_context(contexts: list[dict]) -> str:
     """切片编号组装：[1] 标题路径 (文档 p页)\n内容\n\n[2] ...
 
     注意：清洗发生在 _generate（唯一调用点）——这里只管排版，不做内容改写。
+    （例外：_arbiter_answerable 渲染仲裁提示词前自己清洗——提示词渲染点即清洗点）
     """
     parts = []
     for i, ctx in enumerate(contexts, 1):
@@ -304,7 +325,7 @@ def _make_llm(model_name: str | None = None) -> _QwenChatModel:
 def _query_chain(system_prompt: str, user_prompt: str):
     """查询理解链工厂（LCEL）：prompt | 轻模型（强制非流式）| 取文本+usage。
 
-    浓缩与改写共用这条装配线，三个不变量收拢一处：流式隔离、轻模型选择、
+    浓缩/改写/仲裁共用这条装配线，三个不变量收拢一处：流式隔离、轻模型选择、
     usage 取回——改公共行为只改这里。
     函数内构建（每次调用新建）：设置读取与测试替换都走 _make_llm，
     与检索层 lazy import 的隔离思路一致。
@@ -325,6 +346,44 @@ def _condense_chain():
 def _rewrite_chain():
     """补救改写链：弱检索查询 → 术语化重写（同义扩展 + 去泛词）。"""
     return _query_chain(REWRITE_SYSTEM_PROMPT, REWRITE_USER_PROMPT)
+
+def _arbiter_chain():
+    """检索质量仲裁链（批次八）：边缘带分数的可回答性判定（轻模型，1 次调用）。"""
+    return _query_chain(ARBITER_SYSTEM_PROMPT, ARBITER_USER_PROMPT)
+
+def _arbiter_answerable(question: str, contexts: list[dict]) -> tuple[bool | None, dict | None]:
+    """边缘带仲裁（批次八）：这批检索切片能否回答该查询？
+
+    :param question: 检索意图（search_query——浓缩后的自包含形态，多轮指代已消解；
+                     用它而不是用户原话，仲裁判的是"检索有没有找对东西"）
+    :return: (verdict, usage_md)。verdict True=能回答/False=不能；None=调用或
+             解析失败（调用方回退批次七阈值判定——已知基线，不新造行为）。
+             usage_md 在响应解析失败时仍然返回（token 已烧，账不能丢）。
+    注入防线：检索内容渲染进提示词前过 sanitize_context（批次四原则延伸——
+    提示词渲染点即清洗点）；仲裁是内部判定不进生成链路，标记数不在此透出
+    （generate 节点对 state 原始内容再清洗一次，计数口径不变）。
+    """
+    cleaned = []
+    for ctx in contexts:
+        text, _n = sanitize_context(ctx.get("content") or "")
+        cleaned.append({**ctx, "content": text})
+    try:
+        out = _arbiter_chain().invoke({
+            "question": question,
+            "context": _format_context(cleaned)[:3000],   # 与 judge 同款截断（防超长）
+        })
+    except Exception as e:
+        logger.warning("检索质量仲裁失败，回退阈值判定: %s", e)
+        return None, None
+    text, usage_md = out["text"], out["usage"]
+    try:
+        # 提取 JSON（契约 {"answerable": bool, "reason": str}；LLM 可能在前后加说明文字）
+        start, end = text.find("{"), text.rfind("}") + 1
+        parsed = json.loads(text[start:end])
+        return bool(parsed.get("answerable")), usage_md
+    except (ValueError, AttributeError) as e:
+        logger.warning("仲裁响应解析失败，回退阈值判定: %s", e)
+        return None, usage_md
 
 def _prepare_query(state: QAState) -> dict:
     """查询理解第一跳（批次七）：多轮浓缩（指代消解），单轮直通零调用。
@@ -355,27 +414,63 @@ def _prepare_query(state: QAState) -> dict:
     return {"search_query": search_query, "rewrites": applied,
             "usage": _merge_usage(state.get("usage"), usage_md)}
 
-def _grade(state: QAState) -> dict:
-    """检索质量评估（批次七）：启发式，不用 LLM。
+def _log_weak(basis: str, hits: int, query: str) -> None:
+    """弱检索判定日志（观测点统一：basis 区分判定依据，event 契约不变）。"""
+    logger.info("弱检索判定（%s）", basis,
+                extra={"event": "weak_retrieval", "basis": basis,
+                       "hits": hits, "query": (query or "")[:50]})
 
-    - 空 results → 弱；有精排分且 max < 阈值 → 弱
-    - fail-open：精排降级时结果无 rerank_score——没有质量信号就不判弱，
-      不触发补救（每次补救 = 1 次 LLM + 1 次检索，错杀比漏掉贵）
-    - 开关关 → 不评估（kill switch = 批次六行为原样，信号也不产生）
+def _grade(state: QAState) -> dict:
+    """检索质量评估（批次八：两级信号，ADR-005）。
+
+    批次七诊断：max 精排分与"金块是否在场"几乎无关（在场最低 0.153 / 缺席最高
+    0.665，分数由域/语言/措辞主导）——任何单一阈值的假阳都压倒真弱（0.35 档
+    实测 24:4）。改两级：
+    - 快速通道（零 LLM）：
+      空 → 弱（empty）；max ≥ GRADE_PASS_HIGH → 好（fast_pass）；
+      max < GRADE_EDGE_LOW → 弱（fast_fail，深度噪声连仲裁都省）；
+      无分数（精排降级）→ 不判弱（no_score_fail_open，批次七 fail-open 契约不变）
+    - 边缘带 → LLM 仲裁（这批切片能否回答；REWRITE_MODEL 轻模型 1 次调用）；
+      仲裁失败回退批次七阈值语义（arbiter_error_fallback）——已知基线，不新造行为
+    - GRADE_ARBITER_ENABLED=False → 纯阈值判定（threshold，批次七行为，A/B 归因用）
+    开关关 → 不评估（kill switch = 批次六行为原样，信号也不产生）。
+    grade_basis 记录判定依据（批次八观测契约：为什么判弱不再靠猜）。
     """
     if not settings.AGENTIC_REWRITE_ENABLED:
-        return {"weak_retrieval": False}
+        return {"weak_retrieval": False, "grade_basis": ""}
     contexts = state.get("contexts") or []
-    scores = [c.get("rerank_score") for c in contexts]
-    present = [float(s) for s in scores if isinstance(s, (int, float))]
-    # 三档语义按序可读：空 → 弱；有分数且 max 低于阈值 → 弱；
-    # 无分数信号（精排降级 fail-open）→ 不判弱。bool() 显式包裹，状态契约是真 bool
-    weak = not contexts or (bool(present) and max(present) < settings.RETRIEVAL_GRADE_THRESHOLD)
+    if not contexts:
+        _log_weak("empty", 0, state.get("search_query"))
+        return {"weak_retrieval": True, "grade_basis": "empty"}
+    present = [float(c["rerank_score"]) for c in contexts
+               if isinstance(c.get("rerank_score"), (int, float))]
+    if not present:
+        return {"weak_retrieval": False, "grade_basis": "no_score_fail_open"}
+    max_score = max(present)
+    if max_score >= settings.GRADE_PASS_HIGH:
+        return {"weak_retrieval": False, "grade_basis": "fast_pass"}
+    if max_score < settings.GRADE_EDGE_LOW:
+        _log_weak("fast_fail", len(contexts), state.get("search_query"))
+        return {"weak_retrieval": True, "grade_basis": "fast_fail"}
+    if not settings.GRADE_ARBITER_ENABLED:
+        weak = max_score < settings.RETRIEVAL_GRADE_THRESHOLD
+        if weak:
+            _log_weak("threshold", len(contexts), state.get("search_query"))
+        return {"weak_retrieval": weak, "grade_basis": "threshold"}
+    verdict, arb_usage = _arbiter_answerable(
+        state.get("search_query") or state["question"], contexts)
+    usage = _merge_usage(state.get("usage"), arb_usage)
+    if verdict is None:
+        weak = max_score < settings.RETRIEVAL_GRADE_THRESHOLD
+        if weak:
+            _log_weak("arbiter_error_fallback", len(contexts), state.get("search_query"))
+        return {"weak_retrieval": weak, "grade_basis": "arbiter_error_fallback",
+                "usage": usage}
+    weak = not verdict
+    basis = "arbiter:insufficient" if weak else "arbiter:answerable"
     if weak:
-        logger.info("弱检索判定", extra={"event": "weak_retrieval",
-                                     "hits": len(contexts),
-                                     "query": (state.get("search_query") or "")[:50]})
-    return {"weak_retrieval": weak}
+        _log_weak(basis, len(contexts), state.get("search_query"))
+    return {"weak_retrieval": weak, "grade_basis": basis, "usage": usage}
 
 def _route_after_grade(state: QAState) -> str:
     """条件边：弱检索且补救额度未用完 → rewrite，否则 generate。
@@ -443,7 +538,7 @@ def _generate(state: QAState, config: RunnableConfig) -> dict:
             "context_text": context_text,
             "answer": "知识库中没有相关内容。",
             "llm_error": "",
-            "usage": state.get("usage"),     # 保留浓缩/改写的记账（覆盖语义下不能丢）
+            "usage": state.get("usage"),     # 保留浓缩/改写/仲裁的记账（覆盖语义下不能丢）
             "injection_flagged": 0,
         }
 
@@ -541,6 +636,7 @@ def ask(question: str, doc_name: str = "", top_k: int | None = None,
         "rewrite_rounds": 0,
         "rewrites": 0,
         "weak_retrieval": False,
+        "grade_basis": "",
         "query_vector": query_vector,
         "history": history or [],
         "context_text": "",
@@ -568,6 +664,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
                 message 事件被节点过滤掉，不进答案流）
       done      生成结束：全量 answer + sources + session_id + usage（批次二）
                 + injection_flagged（批次四）+ rewrites / weak_retrieval（批次七）
+                + grade_basis（批次八，判定依据可追溯）
       error     失败（之后不再有事件；批次四起带 injection_flagged 供计数）
     会话持久化与用量记账由 api 层在 done 事件后完成（agent 层不碰存储）。
     """
@@ -586,6 +683,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
             "rewrite_rounds": 0,
             "rewrites": 0,
             "weak_retrieval": False,
+            "grade_basis": "",
             "query_vector": query_vector,
             "history": history,
             "context_text": "",
@@ -604,6 +702,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
     usage: dict | None = None
     flagged = 0
     weak = False
+    grade_basis = ""
     rewrites = 0
     last_query = question
     try:
@@ -611,7 +710,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
             if mode == "messages":
                 msg_chunk, meta = payload
                 # 只透出生成节点的 token：messages 模式对非流式 LLM 调用也会
-                # 发出完整 AIMessage（实测）——浓缩/改写的结果文本不得混进答案流
+                # 发出完整 AIMessage（实测）——浓缩/改写/仲裁的结果文本不得混进答案流
                 if (meta or {}).get("langgraph_node") != "generate":
                     continue
                 text = msg_chunk.content if isinstance(msg_chunk.content, str) else ""
@@ -638,6 +737,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
                                    "query": new_query}
                     elif node_name == "grade":
                         weak = update.get("weak_retrieval", False)
+                        grade_basis = update.get("grade_basis", grade_basis)
                     elif node_name == "retrieve":
                         contexts = update.get("contexts", [])
                         yield {"type": "retrieved", "contexts": contexts}
@@ -665,4 +765,4 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
                 extra={"cited": [s["ref"] for s in sources]})
     yield {"type": "done", "answer": answer, "sources": sources,
            "session_id": session_id, "usage": usage, "injection_flagged": flagged,
-           "rewrites": rewrites, "weak_retrieval": weak}
+           "rewrites": rewrites, "weak_retrieval": weak, "grade_basis": grade_basis}

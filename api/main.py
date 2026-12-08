@@ -425,6 +425,9 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
         "session_id": session_id,
         "usage": usage_md,
         "injection_flagged": flagged,
+        "rewrites": result.get("rewrites", 0),
+        "weak_retrieval": bool(result.get("weak_retrieval")),
+        "grade_basis": result.get("grade_basis", ""),
     }
 
 
@@ -441,7 +444,8 @@ def api_usage(session_id: str = "", x_api_key: str = Header(default="")):
 
 @app.get("/api/stats", dependencies=[Depends(verify_api_key)])
 def api_stats():
-    """运行状态：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记 / 混合降级 计数。
+    """运行状态：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记 / 混合降级
+    / 改写 / 弱检索（批次七）/ 精排降级（批次八）计数。
     requests 含本次查询自身；计数器无 TTL，Redis 重启清零。
     """
     from storage.usage import get_stats

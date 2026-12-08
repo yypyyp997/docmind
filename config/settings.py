@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     # 价格（元/百万 token）：qwen3.7-plus 2/8、qwen3.7-flash 0.2/0.8、
     # qwen3.7-max 12/36；qwen-max 2.4/9.6（旧线，约 2027-03 下线）
     QA_MODEL: str = "qwen3.7-plus"          # 主力模型：生成 + 忠实度 judge
-    REWRITE_MODEL: str = "qwen3.7-flash"    # 浓缩/改写轻模型（成本分层：轻任务用便宜快模型）
+    REWRITE_MODEL: str = "qwen3.7-flash"    # 浓缩/改写/仲裁轻模型（成本分层：轻任务用便宜快模型）
 
     # ---- 数据库（占位符默认值：.env 加载后必被覆盖）----
     DATABASE_URL: str = "postgresql://docmind:***@localhost:15432/docmind"
@@ -58,7 +58,25 @@ class Settings(BaseSettings):
     # ---- 查询理解（批次七：condense + grade + rewrite）----
     AGENTIC_REWRITE_ENABLED: bool = True    # 查询理解总开关（kill switch：关 = 批次六行为原样，评估/计数都不产生）
     REWRITE_MAX_ROUNDS: int = Field(1, ge=0)  # 补救改写轮数上限（0 = 只浓缩不补救；有界是成本底线）
-    RETRIEVAL_GRADE_THRESHOLD: float = Field(0.35, ge=0, le=1)  # 弱检索判定阈值（精排分；批次六实测金块 0.63 vs 噪声 0.19-0.30 的分界）
+
+    # ---- 检索质量仲裁（批次八：ADR-005）----
+    # 批次七诊断：max 精排分与「金块是否在场」几乎无关（金块在场最低 0.153 /
+    # 缺席最高 0.665，分数由域/语言/措辞主导）——单一阈值 0.35 档假阳:真弱 =
+    # 24:4，扫描 0.20-0.40 无一档可用，调参无解。改两级信号：快速通道用分数
+    # 带宽（两端不吃 LLM），边缘带交 LLM 仲裁。
+    GRADE_ARBITER_ENABLED: bool = True      # 边缘带 LLM 仲裁开关（关 = 纯阈值判定，批次七行为，A/B 归因用）
+    GRADE_PASS_HIGH: float = Field(0.5, ge=0, le=1)    # 快速通过上限：max 精排分 ≥ 此值不判弱（不吃 LLM）
+    GRADE_EDGE_LOW: float = Field(0.10, ge=0, le=1)    # 快速否决下限：max 精排分 < 此值直接判弱（深度噪声，不吃 LLM）
+    RETRIEVAL_GRADE_THRESHOLD: float = Field(0.35, ge=0, le=1)  # 阈值判定：批次八起仅作仲裁失败回退 / 仲裁关闭时的判定（批次六校准前提已被批次七数据推翻，保留为已知基线）
+
+    # ---- 精排引擎（批次八：ADR-006）----
+    RERANK_ENGINE: str = Field("api", pattern="^(api|local|auto)$")
+    # api=DashScope gte-rerank（默认，零行为变化）/ local=全量本地 cross-encoder
+    # （离线/对比评估）/ auto=API 失败降级本地再降召回序（生产推荐值）
+    RERANK_LOCAL_MODEL: str = "BAAI/bge-reranker-base"
+    # 本地精排模型（中英双语；多语言场景可换 BAAI/bge-reranker-v2-m3）。
+    # 可选依赖：torch + sentence-transformers 不进项目依赖——未安装时导入不报错，
+    # 调用报清晰指引，auto 的本地兜底再降级为召回序（见 retrieval/local_reranker.py）
 
     # ---- 多轮对话（分层记忆装配参数）----
     CHAT_RECENT_TURNS: int = 2  # 短窗轮数：最近 N 轮原文无条件进提示词

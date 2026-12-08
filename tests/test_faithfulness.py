@@ -1,4 +1,8 @@
-"""faithfulness 轻量版单测：真实 LLM 判定 + Key 缺失契约。真实调用消耗少量额度。"""
+"""faithfulness 轻量版单测：真实 LLM 判定 + Key 缺失契约。真实调用消耗少量额度。
+
+批次八：元陈述豁免（gs-041 教训）——judge 曾把"知识库中没有相关内容"判成
+编造断言；规则 4 显式豁免覆盖范围说明，真实调用用例固化该边界。
+"""
 
 import pytest
 
@@ -22,6 +26,17 @@ def test_hallucinated_answer():
     )
     assert result["faithful"] is False
     assert len(result["unsupported_claims"]) >= 1
+
+def test_meta_statement_not_hallucination():
+    """元陈述豁免（批次八，gs-041 教训）：回答声明"参考内容未涵盖某话题"
+    是覆盖范围说明，不是编造——judge 不得判 False、不得列出编造点。"""
+    result = judge_faithfulness(
+        question="深蹲时应该佩戴护膝吗",
+        context="深蹲时膝盖要对准脚尖方向，避免内扣，循序渐进加重。",
+        answer="参考内容中没有关于护膝的说明，知识库未涵盖该话题。",
+    )
+    assert result["faithful"] is True
+    assert result["unsupported_claims"] == []
 
 def test_missing_key_contract(monkeypatch):
     """Key 缺失 → faithful=None（评估器故障不污染结果）"""
