@@ -2,7 +2,8 @@
 
 回答批次五的承诺：检索层有 golden_eval（固定查询、检索层口径），但「检索命中 +
 生成忠实度」两腿健康度此前没有尺子——本 harness 走真实链路：
-ask() 全图执行（批次七起查询理解——浓缩/改写——在评估口径内）
+ask() 全图执行（批次七起查询理解——浓缩/改写——在评估口径内；批次八起两级
+grade 仲裁也在口径内）
 → 检索命中：doc 级 recall / MRR（复用 golden_eval 指标纯函数，口径同源）
 → 忠实度：judge_faithfulness（002 三态 judge；None = 评估失败，不污染判定）
 → 两腿健康 = recall@3 == 1.0 且 faithful is True
@@ -10,9 +11,15 @@ ask() 全图执行（批次七起查询理解——浓缩/改写——在评估�
 多轮用例（difficulty=coreference，golden_set.jsonl 可选 history 字段）：带 history
 跑真实链路，测「浓缩后检索」的端到端效果——批次七 before/after 的主看点。
 
-成本：每条 1 次生成 + 1 次 judge（主力 settings.QA_MODEL）；--no-judge 只测检索腿省一半；
+批次八（可观测补齐，ADR-005）：逐例存档新增 rerank_scores（与 ranked_docs 对位）
+与 grade_basis（判定依据）——批次七诊断时因存档没有分数被迫离线重跑 72 条精排；
+汇总新增 grade 决策分布，触发率/仲裁量的复盘不再靠手写脚本。
+
+成本：每条 1 次生成 + 1 次 judge（主力 settings.QA_MODEL）+ coreference 10 条浓缩
++ 弱检索补救与边缘带仲裁（REWRITE_MODEL 轻模型）；--no-judge 只测检索腿省一半；
 --limit 试跑。存档 evaluation/results/agentic_<tag>_<ts>.jsonl（gitignore 目录），
-逐例带 search_query / rewrites / answer——改写前后的查询对比是归因的核心证据。
+逐例带 search_query / rewrites / grade_basis / answer——改写前后的查询对比与判定
+依据是归因的核心证据。
 """
 from __future__ import annotations
 
@@ -20,6 +27,7 @@ import argparse
 import json
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,7 +57,9 @@ def run_case(case: dict, judge: bool) -> dict:
         "search_query": result.get("search_query", ""),   # 改写前后的对比证据
         "rewrites": result.get("rewrites", 0),
         "weak_retrieval": bool(result.get("weak_retrieval")),
+        "grade_basis": result.get("grade_basis", ""),     # 判定依据（批次八）
         "ranked_docs": [r.get("doc_name") for r in contexts],
+        "rerank_scores": [r.get("rerank_score") for r in contexts],  # 与 ranked_docs 对位（批次八）
         "first_relevant_rank": next(
             (j for j, r in enumerate(contexts, 1) if r.get("doc_name") in relevant), None),
         "mrr": doc_mrr(contexts, relevant),
@@ -78,7 +88,8 @@ def _avg(rows: list[dict], key: str) -> float:
 
 
 def _slice_avg(sub: list[dict]) -> dict:
-    """切片汇总：检索腿（recall/MRR）+ 忠实腿（三态判定）+ 两腿健康率 + 补救动作量。"""
+    """切片汇总：检索腿（recall/MRR）+ 忠实腿（三态判定）+ 两腿健康率 + 补救动作量
+    + grade 决策分布（批次八）。"""
     judged = [r for r in sub if r.get("faithful") is not None]
     healthy = sum(1 for r in sub
                   if r.get("recall@3") == 1.0 and r.get("faithful") is True)
@@ -93,6 +104,8 @@ def _slice_avg(sub: list[dict]) -> dict:
         "both_healthy_rate": round(healthy / len(sub), 4) if sub else 0.0,
         "rewrites_total": sum(r.get("rewrites", 0) or 0 for r in sub),
         "weak_total": sum(1 for r in sub if r.get("weak_retrieval")),
+        "grade_basis_counts": dict(Counter(
+            r.get("grade_basis") or "none" for r in sub)),
     }
 
 
@@ -112,6 +125,7 @@ def print_summary(summary: dict) -> None:
     print(f"\n[agentic] 总体 n={o['n']}  recall@3={o['recall@3']:.3f}  MRR={o['mrr']:.3f}  "
           f"faithful={o['faithful_true_rate']:.3f}  两腿健康={o['both_healthy_rate']:.3f}  "
           f"rewrites={o['rewrites_total']}  weak={o['weak_total']}  judge_fail={o['judge_fail']}")
+    print(f"  [agentic] grade 决策分布: {o.get('grade_basis_counts', {})}")
     for dim in ("difficulty", "has_history", "lang_target", "domain"):
         for val, s in summary[dim].items():
             print(f"  {dim}={val:<12} n={s['n']:>3}  recall@3={s['recall@3']:.2f}  mrr={s['mrr']:.2f}  "
@@ -160,7 +174,8 @@ def main() -> int:
         rows.append(row)
         print(f"  [{i:>3}/{len(cases)}] {case['id']} rank={row['first_relevant_rank'] or '-'} "
               f"recall@3={row['recall@3']:.2f} faithful={row['faithful']} "
-              f"rewrites={row['rewrites']} weak={row['weak_retrieval']}")
+              f"rewrites={row['rewrites']} weak={row['weak_retrieval']} "
+              f"basis={row['grade_basis'] or '-'}")
         if row["llm_error"]:
             print(f"        !! llm_error: {row['llm_error'][:80]}")
 

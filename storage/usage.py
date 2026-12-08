@@ -6,7 +6,7 @@
   活跃即续期、冷数据自然过期；全局维度单键 → 无 TTL（Redis 重启清零——
   记账是可观测层不是财务账本，不承诺持久）
 - 计数（前缀 stats:）：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记 /
-  混合降级（批次六）/ 查询改写 / 弱检索（批次七，无 TTL，重启清零）
+  混合降级（批次六）/ 查询改写 / 弱检索（批次七）/ 精排降级（批次八，无 TTL，重启清零）
 
 降级契约：Redis 不可用 → 写入静默跳过、读取返回零值——可观测层绝不影响业务。
 """
@@ -15,7 +15,7 @@ import redis
 from config.settings import settings
 from storage.cache import _get_client, incr_by
 
-# stats 计数键（写入方 = api 层 + retrieval 层自报（hybrid 降级），读取方 = get_stats；
+# stats 计数键（写入方 = api 层 + retrieval 层自报（hybrid/rerank 降级），读取方 = get_stats；
 # 常量唯一来源在此）
 STATS_REQUESTS = "stats:requests"
 STATS_DEGRADED = "stats:degraded"
@@ -26,6 +26,7 @@ STATS_INJECTION_FLAGGED = "stats:injection_flagged"   # 批次四：检索内容
 STATS_HYBRID_DEGRADED = "stats:hybrid_degraded"       # 批次六：混合召回全文通道降级次数
 STATS_REWRITES = "stats:rewrites"                     # 批次七：查询改写次数（浓缩+补救，按次累加）
 STATS_WEAK_RETRIEVAL = "stats:weak_retrieval"         # 批次七：最终仍判弱检索的问答数（质量残差）
+STATS_RERANK_DEGRADED = "stats:rerank_degraded"       # 批次八：精排主引擎失败次数（含 auto 下本地兜底前的失败）
 
 _STAT_NAMES = {
     "requests": STATS_REQUESTS,
@@ -37,6 +38,7 @@ _STAT_NAMES = {
     "hybrid_degraded": STATS_HYBRID_DEGRADED,
     "rewrites": STATS_REWRITES,
     "weak_retrieval": STATS_WEAK_RETRIEVAL,
+    "rerank_degraded": STATS_RERANK_DEGRADED,
 }
 
 _ZERO_SNAPSHOT = {"requests": 0, "input_tokens": 0, "output_tokens": 0}
@@ -91,6 +93,18 @@ def incr_hybrid_degraded() -> None:
     「事实产生层自报计数」先例。Redis 不可用静默（incr_by 降级契约）。
     """
     incr_by(STATS_HYBRID_DEGRADED, 1)
+
+
+def incr_rerank_degraded() -> None:
+    """精排主引擎失败计数（批次八，ADR-006）。
+
+    批次七前精排失败是静默 except（返回召回序、无日志无计数）——精排挂着
+    stats 完全看不见。对齐 incr_hybrid_degraded 的「事实产生层自报计数」先例：
+    写入方是 retrieval 层（search_with_rerank），语义 = 主引擎未能完成精排
+    （api 失败 / local 失败；auto 下本地兜底成功也算主引擎失败，只计一次）。
+    Redis 不可用静默（incr_by 降级契约）。
+    """
+    incr_by(STATS_RERANK_DEGRADED, 1)
 
 
 def _snapshot(base: str) -> dict:

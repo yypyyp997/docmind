@@ -10,11 +10,17 @@
 embedding 全量批量一次，两条管线复用同一查询向量——embedding 调用数与管线数无关。
 切片汇总：总体 + 按 domain / lang_target / difficulty，逐例与汇总存档 evaluation/results/。
 
+批次八：--rerank-engine 覆盖精排引擎（ADR-006 对比评估）——同一把尺子（黄金集 62
+条）跑 api 精排与本地 cross-encoder 精排，出 recall/MRR/耗时对比表；local 需已安装
+sentence-transformers（可选依赖，见 retrieval/local_reranker.py）。
+
 用法：
     python evaluation/golden_eval.py                     # 双管线全量 + 存档
     python evaluation/golden_eval.py --mode vector       # 只跑单管线
     python evaluation/golden_eval.py --limit 5           # 试跑前 5 条
     python evaluation/golden_eval.py --tag baseline      # 存档标签（批次六 before 用 baseline）
+    python evaluation/golden_eval.py --mode rerank --rerank-engine local --tag rerank_local
+                                                         # 本地 cross-encoder 对比跑（ADR-006）
 """
 from __future__ import annotations
 
@@ -182,11 +188,18 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=None, help="只跑前 N 条（试跑）")
     parser.add_argument("--tag", default="run", help="存档文件名标签；基线存档建议 --tag baseline")
     parser.add_argument("--no-save", action="store_true", help="不写存档（试跑用）")
+    parser.add_argument("--rerank-engine", choices=["api", "local", "auto"], default=None,
+                        help="覆盖精排引擎（ADR-006 对比评估用；local 需已安装 sentence-transformers）")
     args = parser.parse_args()
 
     from dotenv import load_dotenv
 
     load_dotenv()
+    if args.rerank_engine:
+        # 进程内覆盖 settings 单例（不改 .env）——对比跑只影响本次评估
+        from config.settings import settings
+        settings.RERANK_ENGINE = args.rerank_engine
+        print(f"精排引擎覆盖为: {args.rerank_engine}")
     from storage.embedder import embed_texts
 
     cases = load_golden()

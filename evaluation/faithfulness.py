@@ -7,6 +7,8 @@ faithfulness 量化"语义上的支持度"。
 multimodal-generation 端点（现役 qwen 3.6/3.7/3.8 代唯一可达端点，文本端点报
 url error）并关闭思考（judge 是判定任务，思维链只烧 token）——
 qwen-turbo 下线事故后模型名一律走配置，不再写死。
+批次八（gs-041 教训）：judge 把"知识库中没有相关内容"这类元陈述判成了编造
+断言——判定对象是内容断言，对上下文覆盖范围的说明不算编造，规则 4 显式豁免。
 """
 import json
 import dashscope
@@ -17,7 +19,9 @@ FAITHFULNESS_PROMPT = """你是评估专家。判断【回答】是否被【参�
 1. 回答中的每个事实性断言，必须在参考内容中有依据
 2. 回答超出参考内容的编造内容（数据、事实、结论）= 不忠实
 3. 回答中的通用建议（如"循序渐进训练"）不算编造
-4. 只输出 JSON，格式：{{"faithful": true/false, "unsupported_claims": ["编造点1", ...]}}
+4. 回答中"知识库中没有相关内容/参考内容未涵盖"类的陈述，是对上下文覆盖范围的
+   说明（元陈述），不算编造——判定对象是内容断言，不是覆盖范围说明
+5. 只输出 JSON，格式：{{"faithful": true/false, "unsupported_claims": ["编造点1", ...]}}
 
 【问题】{question}
 【参考内容】{context}

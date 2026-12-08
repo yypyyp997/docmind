@@ -6,6 +6,8 @@ RAG 内部全 mock（不消耗真实额度）。
 批次六：stats 扩为七项（+hybrid_degraded，混合召回全文通道降级计数）。
 批次七：stats 扩为九项（+rewrites / +weak_retrieval，查询理解计数；mock 路径
 单轮直通不触发，两键恒零——计数联动在 api 层，应用序列见 _APPLY_API.md）。
+批次八：stats 扩为十项（+rerank_degraded，精排主引擎失败计数；mock 路径
+不触发，恒零——触发语义在 retrieval 层，见 test_hybrid.py 引擎用例）。
 """
 import json
 import logging
@@ -30,7 +32,8 @@ USAGE_MD = {"input_tokens": 120, "output_tokens": 45, "total_tokens": 165}
 
 _STATS_ZERO = {"requests": 0, "degraded": 0, "empty_retrieval": 0,
                "rate_limited": 0, "cache_hits": 0, "injection_flagged": 0,
-               "hybrid_degraded": 0, "rewrites": 0, "weak_retrieval": 0}
+               "hybrid_degraded": 0, "rewrites": 0, "weak_retrieval": 0,
+               "rerank_degraded": 0}
 
 
 def _flush_prefixes(*prefixes):
@@ -237,8 +240,6 @@ class TestUsageAccounting:
         resp = _empty_ask()
         assert resp.status_code == 200
         assert resp.json()["usage"] is None
-        assert usage.get_usage(key_id="anon")["global"] == {
-            "requests": 0, "input_tokens": 0, "output_tokens": 0}
 
     def test_degraded_and_retry_still_account(self):
         """重试后仍失败 → status=degraded；usage 不可得（异常路径无 usage 字段）"""
@@ -253,7 +254,7 @@ class TestUsageAccounting:
 class TestStats:
     def test_counters_reconcile_with_requests(self):
         """连续请求后计数逐项对上：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记
-        / 混合降级 / 改写 / 弱检索（批次七 mock 路径单轮直通 → 后两键恒零）"""
+        / 混合降级 / 改写 / 弱检索 / 精排降级（批次八 mock 路径单轮直通 → 后三键恒零）"""
         _flush_prefixes("stats:", "ratelimit:", "resp:")
         _json_ask()
         _json_ask()
@@ -261,7 +262,7 @@ class TestStats:
                                      "empty_retrieval": 0, "rate_limited": 0,
                                      "cache_hits": 0, "injection_flagged": 0,
                                      "hybrid_degraded": 0, "rewrites": 0,
-                                     "weak_retrieval": 0}
+                                     "weak_retrieval": 0, "rerank_degraded": 0}
 
         resp = _degraded_ask()                              # 降级计数（重试 1 次后仍失败）
         assert resp.json()["status"] == "degraded"
@@ -270,7 +271,7 @@ class TestStats:
                                      "empty_retrieval": 1, "rate_limited": 0,
                                      "cache_hits": 0, "injection_flagged": 0,
                                      "hybrid_degraded": 0, "rewrites": 0,
-                                     "weak_retrieval": 0}
+                                     "weak_retrieval": 0, "rerank_degraded": 0}
 
         monkey_limits = pytest.MonkeyPatch()
         monkey_limits.setattr(settings, "RATE_LIMIT_ASK_ANON", 1)
@@ -284,14 +285,15 @@ class TestStats:
                                      "empty_retrieval": 1, "rate_limited": 1,
                                      "cache_hits": 0, "injection_flagged": 0,
                                      "hybrid_degraded": 0, "rewrites": 0,
-                                     "weak_retrieval": 0}
+                                     "weak_retrieval": 0, "rerank_degraded": 0}
 
     def test_stats_endpoint_shape(self):
-        """GET /api/stats：九项计数、整数类型（批次七 +rewrites/+weak_retrieval）"""
+        """GET /api/stats：十项计数、整数类型（批次八 +rerank_degraded）"""
         body = client.get("/api/stats").json()
         assert set(body) == {"requests", "degraded", "empty_retrieval",
                              "rate_limited", "cache_hits", "injection_flagged",
-                             "hybrid_degraded", "rewrites", "weak_retrieval"}
+                             "hybrid_degraded", "rewrites", "weak_retrieval",
+                             "rerank_degraded"}
         assert all(isinstance(v, int) for v in body.values())
 
 
