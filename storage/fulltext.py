@@ -44,7 +44,8 @@ def to_tsvector_text(content: str) -> str:
 
 
 def fulltext_search(
-    tokens: list[str], k: int = 10, doc_name: str | None = None
+    tokens: list[str], k: int = 10, doc_name: str | None = None,
+    allowed_groups: list[str] | None = None,
 ) -> list[dict]:
     """全文通道：tsv @@ (token1 || token2 || ...) 任一命中，ts_rank 降序取 top k。
 
@@ -52,6 +53,8 @@ def fulltext_search(
     token 经 plainto_tsquery 安全 lexize——特殊字符无注入/语法风险。
     :param tokens: tokenize 产物（原样透传即可，函数内截断与清洗）
     :param doc_name: 可选，按文档过滤（与向量通道同款 metadata filter）
+    :param allowed_groups: 可选，可见分组前缀白名单（批次十一 ACL；与向量通道
+                           同源执行——None = 不过滤，空列表 = 什么都不可见）
     :return: 与 search() 同构的字典列表（chunk_id/heading_path/content/page/
              doc_name + fulltext_score），按相关性降序
     :raises psycopg.Error: SQL 失败（调用方按降级契约处理，不在此吞异常）
@@ -65,6 +68,10 @@ def fulltext_search(
     if doc_name:
         where += " AND d.doc_name = %s"
         params.append(doc_name)
+    if allowed_groups is not None:
+        # ACL（批次十一）：与向量通道同源的 SQL 层白名单收窄
+        where += " AND split_part(d.doc_name, '/', 1) = ANY(%s)"
+        params.append(list(allowed_groups))
     sql = f"""
         SELECT c.id, c.heading_path, c.content, c.page, d.doc_name,
                ts_rank(c.tsv, ({or_expr})) AS score

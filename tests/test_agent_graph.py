@@ -26,6 +26,10 @@
 - 仲裁调用锁定 temperature=0（payload 断言）；生成调用不带温度键（端点默认）
   ——判定与生成的采样策略分层由专属用例固化（gs-048 探针：默认温度下
   同一输入三次判定 [True, False, False]，评估尺子带采样噪声）
+
+批次十一（ACL）mock 约定：
+- allowed_groups 进初始 state 并透传 search_with_rerank：默认 None（不过滤，
+  评估 harness 数字不变的对照保证），显式传入时原样透传（kwargs 捕获断言）
 """
 from unittest.mock import patch, MagicMock
 
@@ -125,6 +129,43 @@ class TestAskFlow:
         assert result["answer"] == ""
         assert "InternalError" in result["llm_error"]
         assert result["sources"] == []
+
+
+class TestACLPassThrough:
+    """批次十一 ACL：allowed_groups 进初始 state 并透传检索层（None = 不过滤）。"""
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_ask_passes_allowed_groups_to_retrieval(self, mock_search, mock_llm_call):
+        """显式传入：ask → 初始 state → 检索节点原样透传（kwargs 捕获）"""
+        mock_search.return_value = CTX
+        mock_llm_call.return_value = _mock_llm("膝盖对准脚尖 [1]。")
+        from agent.graph import ask
+        ask("深蹲要注意什么？", allowed_groups=["public", "team"])
+        assert mock_search.call_args.kwargs["allowed_groups"] == ["public", "team"]
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_ask_default_allowed_groups_is_none(self, mock_search, mock_llm_call):
+        """默认不传 → 检索层收到 None（现行为；评估 harness 数字不变的对照保证）"""
+        mock_search.return_value = CTX
+        mock_llm_call.return_value = _mock_llm("膝盖对准脚尖 [1]。")
+        from agent.graph import ask
+        ask("深蹲要注意什么？")
+        assert mock_search.call_args.kwargs["allowed_groups"] is None
+
+    def test_stream_passes_allowed_groups_to_retrieval(self):
+        """流式入口同样透传（事件契约不变）"""
+        with patch("dashscope.MultiModalConversation.call") as mock_llm, \
+             patch("retrieval.searcher.search_with_rerank") as mock_search:
+            mock_search.return_value = CTX
+            mock_llm.return_value = iter([_mock_llm(t) for t in ("深蹲时膝盖", "对准脚尖 [1]。")])
+            from agent.graph import ask_stream
+            events = list(ask_stream("深蹲要注意什么？", session_id="s",
+                                     allowed_groups=["public"]))
+        assert mock_search.call_args.kwargs["allowed_groups"] == ["public"]
+        assert events[-1]["type"] == "done"
+
 
 class TestQueryUnderstanding:
     """批次七：condense + grade + rewrite 条件边回环（ADR-003 触发器 1 启用）。"""

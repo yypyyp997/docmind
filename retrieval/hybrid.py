@@ -71,6 +71,7 @@ def hybrid_recall(
     fulltext_k: int = 10,
     fuse_k: int = 20,
     doc_name: str | None = None,
+    allowed_groups: list[str] | None = None,
 ) -> tuple[list[dict], bool]:
     """混合召回：返回 (召回结果, 是否降级)。
 
@@ -79,11 +80,14 @@ def hybrid_recall(
       单路 RRF = 原序——不是降级，是查询对全文通道天然无需求）
     - 两路都召回的 chunk 按 chunk_id 合并字段（向量 dict 优先保留 distance，
       补 fulltext_score），融合池取前 fuse_k 交精排
+    - 分组权限（批次十一）：allowed_groups 同源传给向量与全文两条通道，
+      SQL 层收窄；None = 不过滤（现行为）
     """
     from retrieval.searcher import search
 
     vec_results = search(
-        query, top_k=vector_k, doc_name=doc_name, query_vector=query_vector
+        query, top_k=vector_k, doc_name=doc_name, query_vector=query_vector,
+        allowed_groups=allowed_groups,
     )
     # 全文通道整段纳入降级契约（导入 + 分词 + SQL）：分词库缺失/故障与 SQL
     # 故障同属"全文通道失联"——降级纯向量 + hybrid_degraded 计数可观测，
@@ -95,7 +99,8 @@ def hybrid_recall(
             for r in vec_results:
                 r["fuse_sources"] = "v"
             return vec_results, False      # 查询对全文通道天然无需求，不算降级
-        ft_results = fulltext_search(tokens, k=fulltext_k, doc_name=doc_name)
+        ft_results = fulltext_search(tokens, k=fulltext_k, doc_name=doc_name,
+                                     allowed_groups=allowed_groups)
     except Exception:
         for r in vec_results:
             r["fuse_sources"] = "v"

@@ -13,6 +13,9 @@ metadata filter 顺路支持：doc_name 参数可按文档过滤（企业 RAG �
         生产推荐值）。精排失败计数（rerank_degraded）+ 日志——批次七前是静默
         降级（无观测），批次八对齐 hybrid_degraded 先例；降级返回召回序
         （召回 RRF 序），检索不因精排挂而失败
+- 分组权限（批次十一，ADR-008）：allowed_groups = 可见分组前缀白名单，
+        向量与全文两条召回通道在 SQL 层同源收窄（检索前过滤，非检索后丢弃）；
+        None = 不过滤（评估 harness 与既有调用方的现行为）
 """
 
 from utils.logger import get_logger
@@ -22,13 +25,16 @@ from storage.embedder import embed_texts
 logger = get_logger("retrieval.searcher")
 
 def search(query: str, top_k: int = 5, doc_name: str | None = None,
-           query_vector: list[float] | None = None) -> list[dict]:
+           query_vector: list[float] | None = None,
+           allowed_groups: list[str] | None = None) -> list[dict]:
     """语义检索：返回与 query 语义最近的 top_k 个 Chunk。
 
     :param query: 自然语言查询
     :param top_k: 返回条数
     :param doc_name: 可选，只在该文档内检索（metadata filter）
     :param query_vector: 可选，外部传入查询向量（评估 harness 复用 embedding）
+    :param allowed_groups: 可选，可见分组前缀白名单（批次十一 ACL；None = 不过滤，
+                           空列表 = 什么都不可见——fail-safe 方向）
     :return: 字典列表，含 chunk_id/heading_path/content/page/doc_name/distance
     :raises EmbeddingError: 查询向量化失败
     """
@@ -42,11 +48,17 @@ def search(query: str, top_k: int = 5, doc_name: str | None = None,
              FROM chunks c
              JOIN documents d ON c.doc_id = d.id"""
     params: list = [str(qvec)]
-
+    wheres: list[str] = []
     if doc_name:
-        sql += " WHERE d.doc_name = %s"
+        wheres.append("d.doc_name = %s")
         params.append(doc_name)
-
+    if allowed_groups is not None:
+        # ACL（批次十一）：分组前缀白名单在 SQL 层收窄——与全文通道同源执行，
+        # 检索前过滤而非检索后丢弃；psycopg 把 list 适配为 PG 数组
+        wheres.append("split_part(d.doc_name, '/', 1) = ANY(%s)")
+        params.append(list(allowed_groups))
+    if wheres:
+        sql += " WHERE " + " AND ".join(wheres)
     sql += " ORDER BY c.embedding <=> %s::vector LIMIT %s"
     params.extend([str(qvec), top_k])
 
@@ -69,7 +81,8 @@ def search(query: str, top_k: int = 5, doc_name: str | None = None,
 
 def search_with_rerank(query: str, recall_k: int = 20, top_n: int = 3,
                        doc_name: str | None = None,
-                       query_vector: list[float] | None = None) -> list[dict]:
+                       query_vector: list[float] | None = None,
+                       allowed_groups: list[str] | None = None) -> list[dict]:
     """两阶段检索：第一阶段混合召回（可开关、可降级），第二阶段精排（引擎三态）。
 
     - HYBRID_ENABLED=True：召回 = RRF(向量 recall_k, 全文 FULLTEXT_K)
@@ -81,6 +94,7 @@ def search_with_rerank(query: str, recall_k: int = 20, top_n: int = 3,
     - 精排引擎（批次八）：api = DashScope gte-rerank（默认）；local = 本地
       cross-encoder（离线/对比评估）；auto = API 失败 → 本地兜底 → 召回序
       （降级链每一跳都不阻断，rerank_degraded 计数主引擎失败）
+    - 分组权限（批次十一）：allowed_groups 原样透传召回层（None = 不过滤）
     :raises EmbeddingError: 查询向量化失败
     """
     from config.settings import settings
@@ -95,13 +109,14 @@ def search_with_rerank(query: str, recall_k: int = 20, top_n: int = 3,
             query, query_vector=query_vector, vector_k=recall_k,
             fulltext_k=settings.FULLTEXT_K,
             fuse_k=recall_k + settings.FULLTEXT_K, doc_name=doc_name,
+            allowed_groups=allowed_groups,
         )
         if degraded:
             from storage.usage import incr_hybrid_degraded
             incr_hybrid_degraded()
     else:
         recall = search(query, top_k=recall_k, doc_name=doc_name,
-                        query_vector=query_vector)
+                        query_vector=query_vector, allowed_groups=allowed_groups)
 
     from retrieval.reranker import rerank
     from retrieval.local_reranker import rerank_local

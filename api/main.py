@@ -25,6 +25,13 @@
   （否则下一轮历史缺一轮）
 - 注入计数：图状态的 injection_flagged（本轮被清洗机制标记的疑似指令片段数）
   → stats.injection_flagged + 响应体/.done 事件透出（可观测增量字段，客户端可忽略）
+
+批次十一（检索侧分组权限 ACL，ADR-008）：
+- 档位 public < team < restricted：匿名/开发态 = public，主 API_KEY = restricted
+  （全量，向后兼容），API_KEY_CLEARANCES 映射钥匙 → 指定档位（也参与认证）
+- ask/search 按调用方档位把可见分组白名单传进检索层（SQL 前缀过滤，两条召回
+  通道同源收窄）；ACL_ENABLED=False 或评估 harness 直连 agent 层 = 不过滤（现行为）
+- 响应缓存键加档位段——restricted 的答案不能 replay 给低档位调用方
 """
 import hashlib
 import json
@@ -36,7 +43,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from config.settings import settings
+from config.settings import groups_for_clearance, settings
 from utils.logger import get_logger, request_id_var
 
 logger = get_logger("api")
@@ -75,22 +82,56 @@ async def request_logging(request: Request, call_next):
     return response
 
 
+def _caller_clearance(x_api_key: str) -> str | None:
+    """调用方权限档位（批次十一 ACL，ADR-008）。None = 不过滤（ACL 关闭时）。
+
+    判定顺序（先具体后兜底，拿不准往低档靠——fail-safe 方向）：
+    - ACL 关（ACL_ENABLED=False）→ None（全量，等于批次十一前行为）
+    - 开发态（API_KEY 未配置）→ public（本地调试只看公开语料，不再匿名全量）
+    - 带钥匙但为空 / 未知钥匙 → public
+    - 档位映射命中 → 映射档位
+    - 主钥匙 → restricted（全量，向后兼容）
+    """
+    if not settings.ACL_ENABLED:
+        return None
+    if not API_KEY:
+        return "public"
+    key = (x_api_key or "").strip()
+    if not key:
+        return "public"
+    mapped = settings.API_KEY_CLEARANCES.get(key)
+    if mapped:
+        return mapped
+    if key == API_KEY:
+        return "restricted"
+    return "public"
+
+
 def verify_api_key(x_api_key: str = Header(default="")) -> None:
-    """API Key 认证依赖。未配置 API_KEY 时跳过认证（开发模式）。"""
+    """API Key 认证依赖。未配置 API_KEY 时跳过认证（开发模式）。
+
+    批次十一：档位映射钥匙与主钥匙同权通过认证——映射只决定能看什么
+    （_caller_clearance），不改变有没有资格调用。空串守卫防映射含空钥匙
+    被匿名请求利用。"""
     if not API_KEY:
         return
-    if x_api_key != API_KEY:
-        logger.warning("认证失败", extra={"event": "auth_failed"})
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="无效的 API Key",
-        )
+    if x_api_key and (x_api_key == API_KEY or x_api_key in settings.API_KEY_CLEARANCES):
+        return
+    logger.warning("认证失败", extra={"event": "auth_failed"})
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="无效的 API Key",
+    )
 
 
 def _key_hash(x_api_key: str) -> str | None:
-    """认证态判定 + Key 哈希（不落原始密钥）：有效 Key → 16 位十六进制，否则 None。"""
-    if API_KEY and x_api_key == API_KEY:
-        return hashlib.sha256(x_api_key.encode()).hexdigest()[:16]
+    """认证态判定 + Key 哈希（不落原始密钥）：有效 Key → 16 位十六进制，否则 None。
+
+    批次十一：映射钥匙与主钥匙同权参与哈希——限流与用量记账按钥匙身份区分，
+    映射钥匙不再与匿名混在一个桶里。"""
+    key = (x_api_key or "").strip()
+    if API_KEY and key and (key == API_KEY or key in settings.API_KEY_CLEARANCES):
+        return hashlib.sha256(key.encode()).hexdigest()[:16]
     return None
 
 
@@ -199,15 +240,19 @@ def _sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 @app.post("/api/search", dependencies=[Depends(make_rate_limiter("search")), Depends(verify_api_key)])
-def api_search(req: SearchRequest):
-    """语义检索（rerank 可选开关）"""
+def api_search(req: SearchRequest, x_api_key: str = Header(default="")):
+    """语义检索（rerank 可选开关）。批次十一 ACL：结果按调用方档位过滤
+    （SQL 层分组前缀白名单，两条召回通道同源收窄）。"""
     from retrieval.searcher import search, search_with_rerank
 
+    allowed_groups = groups_for_clearance(_caller_clearance(x_api_key))
     if req.use_rerank:
         results = search_with_rerank(req.query, recall_k=settings.RECALL_K,
-                                     top_n=req.top_k, doc_name=req.doc_name or None)
+                                     top_n=req.top_k, doc_name=req.doc_name or None,
+                                     allowed_groups=allowed_groups)
     else:
-        results = search(req.query, top_k=req.top_k, doc_name=req.doc_name or None)
+        results = search(req.query, top_k=req.top_k, doc_name=req.doc_name or None,
+                         allowed_groups=allowed_groups)
 
     return {
         "query": req.query,
@@ -285,11 +330,15 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
     history = assemble_history(req.session_id, query_vector) if req.session_id else []
     session_id = req.session_id or new_session_id()
     key_id = _caller_key_id(x_api_key)
+    clearance = _caller_clearance(x_api_key)          # 批次十一 ACL：调用方档位
+    allowed_groups = groups_for_clearance(clearance)  # None = 不过滤（ACL 关或 restricted 满档）
     request_id = request_id_var.get()   # 流式段在新任务里执行，需显式恢复请求上下文
 
     # ---- 响应缓存探测（批次四）----
-    # 键 = 知识库版本 + 问题 + 历史指纹。历史必须进指纹：同一问题在不同会话
-    # 上下文里答案可以不同，只按 (query, 库版本) 缓存会把追问答成首轮答案。
+    # 键 = 知识库版本 + 调用方档位 + 问题 + 历史指纹。历史必须进指纹：同一问题
+    # 在不同会话上下文里答案可以不同，只按 (query, 库版本) 缓存会把追问答成
+    # 首轮答案；档位必须进键（批次十一）——restricted 缓存的答案不能 replay 给
+    # 低档位调用方（缓存键失配 = 天然未授权，旧条目 TTL 兜底过期）。
     # 版本失效靠 storage 层入库/删除递增（cache.KB_VERSION_KEY），TTL 是时间兜底。
     cache_key = ""
     cached = None
@@ -298,7 +347,7 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
             history, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
         digest = hashlib.sha256(
             f"{req.question.strip()}|{history_fp}".encode("utf-8")).hexdigest()[:24]
-        cache_key = f"resp:{get_kb_version()}:{digest}"
+        cache_key = f"resp:{get_kb_version()}:{clearance or 'all'}:{digest}"
         raw = cache_get(cache_key)
         if raw:
             try:
@@ -347,7 +396,8 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
             retrieved_contexts: list[dict] = []
             for event in ask_stream(req.question, doc_name=req.doc_name,
                                     top_k=req.top_k, query_vector=query_vector,
-                                    history=history, session_id=session_id):
+                                    history=history, allowed_groups=allowed_groups,
+                                    session_id=session_id):
                 if event["type"] == "done":
                     final = event
                 elif event["type"] == "error":
@@ -384,7 +434,8 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
         )
 
     result = ask(req.question, doc_name=req.doc_name, top_k=req.top_k,
-                 query_vector=query_vector, history=history)
+                 query_vector=query_vector, history=history,
+                 allowed_groups=allowed_groups)
     flagged = result.get("injection_flagged", 0)
     if flagged:
         incr_counter(STATS_INJECTION_FLAGGED)

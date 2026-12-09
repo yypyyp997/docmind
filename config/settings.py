@@ -38,6 +38,12 @@ class Settings(BaseSettings):
 
     # ---- API 服务 ----
     API_KEY: SecretStr = SecretStr("")       # 空 = 开发模式（API 跳过认证）
+    API_KEY_CLEARANCES: dict[str, str] = Field(default_factory=dict)
+    # 多钥匙档位映射（批次十一 ACL，ADR-008）：{"<完整key>": "public|team|restricted"}。
+    # 映射钥匙同样可用于认证（verify_api_key 双源）；主 API_KEY 不在映射内默认
+    # restricted（全量，向后兼容）；匿名/开发态 = public。.env 示例（JSON）：
+    # API_KEY_CLEARANCES={"k-team":"team","k-pub":"public"}
+    ACL_ENABLED: bool = True                 # 检索分组权限总开关（kill switch：关 = 任何调用方全量可见，现行为）
     DOCS_BASE_DIR: str = str(Path(__file__).resolve().parent.parent / "docs" / "official")
 
     # ---- 日志 ----
@@ -108,6 +114,19 @@ class Settings(BaseSettings):
         带换行的 key 放不进 HTTP 头（requests 抛 InvalidHeader）。"""
         return v.strip() if isinstance(v, str) else v
 
+    @field_validator("API_KEY_CLEARANCES", mode="before")
+    @classmethod
+    def _validate_clearances(cls, v):
+        """钥匙档位映射校验：空钥匙拒绝（空串可被匿名利用），档位枚举白名单。"""
+        if not isinstance(v, dict):
+            return v        # 非 dict 交给 pydantic 的类型解析报错
+        for k, level in v.items():
+            if not str(k).strip():
+                raise ValueError("API_KEY_CLEARANCES 的钥匙不能为空串")
+            if level not in CLEARANCE_ORDER:
+                raise ValueError(f"档位必须是 {'/'.join(CLEARANCE_ORDER)} 之一，得到 {level!r}")
+        return v
+
     @property
     def ACTIVE_DATABASE_URL(self) -> str:
         """当前生效的连接串：ENV 决定开发库还是测试库。"""
@@ -118,6 +137,26 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+
+CLEARANCE_ORDER = ("public", "team", "restricted")   # 语料分组档位：低 → 高，高层级包含低层级全部可见范围
+
+
+def groups_for_clearance(clearance: str | None) -> list[str] | None:
+    """档位 → 可见分组前缀白名单（检索 SQL 过滤用；None = 不过滤）。
+
+    层级包含：team 档可见 public+team；restricted 满档 = 全量不过滤（返回
+    None）——主钥匙与 MCP 第一方调用向后兼容批次十一前行为（无前缀文档也可见）。
+    未知档位按最低档 public 处理——fail-safe：权限判断出错宁可少看不可多看
+    （批次十一，ADR-008）。
+    """
+    if clearance is None or clearance == "restricted":
+        return None
+    try:
+        idx = CLEARANCE_ORDER.index(clearance)
+    except ValueError:
+        idx = 0
+    return list(CLEARANCE_ORDER[: idx + 1])
 
 
 settings = Settings()
