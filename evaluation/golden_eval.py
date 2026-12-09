@@ -14,6 +14,11 @@ embedding 全量批量一次，两条管线复用同一查询向量——embeddi
 条）跑 api 精排与本地 cross-encoder 精排，出 recall/MRR/耗时对比表；local 需已安装
 sentence-transformers（可选依赖，见 retrieval/local_reranker.py）。
 
+批次十：小节级标注（ADR-007）——golden_set 可选 section_hints 字段（每条 {"doc",
+"key"}，key 为标题关键字子串，空串 = 无标题语料的文档级标注），逐例与汇总新增
+section_hit@3 / section_mrr 双口径指标，存档新增 heading_paths（与 ranked_docs
+对位）。doc 级口径与历史完全一致，两套分数并存互不替代。
+
 用法：
     python evaluation/golden_eval.py                     # 双管线全量 + 存档
     python evaluation/golden_eval.py --mode vector       # 只跑单管线
@@ -72,6 +77,35 @@ def keyword_hit_at_k(results: list[dict], keywords: list[str], k: int) -> bool:
     return False
 
 
+def section_hit_at_k(results: list[dict], section_hints: list[dict] | None, k: int) -> bool:
+    """section 级 hit@k（批次十）：top-k 里存在落在标注小节内的 chunk 即命中。
+
+    hint = {"doc": 文档名, "key": 标题关键字}；chunk 命中条件 = doc_name 相同且
+    key 是其 heading_path 的子串。key 为空串 = 该文档无标题结构，任意 chunk 计
+    命中——语义退化为 doc 级，是对值班手册等无标题语料的诚实标注（ADR-007）。
+    """
+    hints = {(h.get("doc"), h.get("key") or "") for h in section_hints or []}
+    if not hints:
+        return False
+    for r in results[:k]:
+        hp = r.get("heading_path") or ""
+        if any(r.get("doc_name") == d and key in hp for d, key in hints):
+            return True
+    return False
+
+
+def section_mrr(results: list[dict], section_hints: list[dict] | None) -> float:
+    """section 级 MRR（批次十）：第一个落在标注小节内的 chunk 排名（1 起）倒数；未命中 0。"""
+    hints = {(h.get("doc"), h.get("key") or "") for h in section_hints or []}
+    if not hints:
+        return 0.0
+    for i, r in enumerate(results, 1):
+        hp = r.get("heading_path") or ""
+        if any(r.get("doc_name") == d and key in hp for d, key in hints):
+            return 1.0 / i
+    return 0.0
+
+
 # ---------- 评估主流程（检索依赖 lazy import，测试环境不触发 .env/DB/API）----------
 
 def load_golden() -> list[dict]:
@@ -123,6 +157,9 @@ def run_mode(
             "first_relevant_rank": rank,
             "mrr": doc_mrr(results, relevant),
             "hit@3": keyword_hit_at_k(results, c["keywords"], 3),
+            "heading_paths": [r.get("heading_path") for r in results],  # 与 ranked_docs 对位（批次十）
+            "section_hit@3": section_hit_at_k(results, c.get("section_hints"), 3),
+            "section_mrr": section_mrr(results, c.get("section_hints")),
         }
         for k in k_list:
             row[f"recall@{k}"] = doc_recall_at_k(results, relevant, k)
@@ -139,6 +176,9 @@ def _avg(rows: list[dict], key: str) -> float:
 def _slice_avg(sub: list[dict], k_list: tuple[int, ...]) -> dict:
     out: dict = {"n": len(sub), "mrr": round(_avg(sub, "mrr"), 4)}
     out["hit@3"] = round(sum(1 for r in sub if r["hit@3"]) / len(sub), 4) if sub else 0.0
+    out["section_hit@3"] = round(
+        sum(1 for r in sub if r.get("section_hit@3")) / len(sub), 4) if sub else 0.0
+    out["section_mrr"] = round(_avg(sub, "section_mrr"), 4)
     for k in k_list:
         out[f"recall@{k}"] = round(_avg(sub, f"recall@{k}"), 4)
     return out
@@ -158,11 +198,13 @@ def summarize(rows: list[dict], k_list: tuple[int, ...]) -> dict:
 def print_summary(mode: str, summary: dict, k_list: tuple[int, ...]) -> None:
     o = summary["overall"]
     ks = "  ".join(f"recall@{k}={o[f'recall@{k}']:.3f}" for k in k_list)
-    print(f"\n[{mode}] 总体 n={o['n']}  {ks}  MRR={o['mrr']:.3f}  hit@3={o['hit@3']:.3f}")
+    print(f"\n[{mode}] 总体 n={o['n']}  {ks}  MRR={o['mrr']:.3f}  hit@3={o['hit@3']:.3f}  "
+          f"section_hit@3={o['section_hit@3']:.3f}  section_mrr={o['section_mrr']:.3f}")
     for dim in ("lang_target", "difficulty", "domain"):
         for val, s in summary[dim].items():
             ks2 = " ".join(f"@{k}={s[f'recall@{k}']:.2f}" for k in k_list)
-            print(f"  {dim}={val:<10} n={s['n']:>3}  recall {ks2}  mrr={s['mrr']:.2f}  hit3={s['hit@3']:.2f}")
+            print(f"  {dim}={val:<10} n={s['n']:>3}  recall {ks2}  mrr={s['mrr']:.2f}  "
+                  f"hit3={s['hit@3']:.2f}  sec3={s['section_hit@3']:.2f}")
 
 
 def save_archive(

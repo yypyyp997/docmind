@@ -15,6 +15,10 @@ grade 仲裁也在口径内）
 与 grade_basis（判定依据）——批次七诊断时因存档没有分数被迫离线重跑 72 条精排；
 汇总新增 grade 决策分布，触发率/仲裁量的复盘不再靠手写脚本。
 
+批次十（ADR-007）：逐例存档新增 heading_paths（与 ranked_docs 对位）与
+section_hit@3 / section_mrr（小节级双口径，标注来自 golden_set.section_hints）——
+「文档对了但小节错了」不再隐形；doc 级口径不变，历史可比。
+
 成本：每条 1 次生成 + 1 次 judge（主力 settings.QA_MODEL）+ coreference 10 条浓缩
 + 弱检索补救与边缘带仲裁（REWRITE_MODEL 轻模型）；--no-judge 只测检索腿省一半；
 --limit 试跑。存档 evaluation/results/agentic_<tag>_<ts>.jsonl（gitignore 目录），
@@ -41,7 +45,7 @@ K_LIST = (3, 5, 10)
 def run_case(case: dict, judge: bool) -> dict:
     """跑单条：真实链路 ask() → 检索指标（复用 golden_eval 纯函数）→ 忠实度 judge。"""
     from agent.graph import ask
-    from evaluation.golden_eval import doc_mrr, doc_recall_at_k
+    from evaluation.golden_eval import doc_mrr, doc_recall_at_k, section_hit_at_k, section_mrr
 
     relevant = set(case["relevant_doc_names"])
     result = ask(case["query"], history=case.get("history") or [])
@@ -60,6 +64,9 @@ def run_case(case: dict, judge: bool) -> dict:
         "grade_basis": result.get("grade_basis", ""),     # 判定依据（批次八）
         "ranked_docs": [r.get("doc_name") for r in contexts],
         "rerank_scores": [r.get("rerank_score") for r in contexts],  # 与 ranked_docs 对位（批次八）
+        "heading_paths": [r.get("heading_path") for r in contexts],  # 与 ranked_docs 对位（批次十）
+        "section_hit@3": section_hit_at_k(contexts, case.get("section_hints"), 3),
+        "section_mrr": section_mrr(contexts, case.get("section_hints")),
         "first_relevant_rank": next(
             (j for j, r in enumerate(contexts, 1) if r.get("doc_name") in relevant), None),
         "mrr": doc_mrr(contexts, relevant),
@@ -106,6 +113,9 @@ def _slice_avg(sub: list[dict]) -> dict:
         "weak_total": sum(1 for r in sub if r.get("weak_retrieval")),
         "grade_basis_counts": dict(Counter(
             r.get("grade_basis") or "none" for r in sub)),
+        "section_hit@3": round(
+            sum(1 for r in sub if r.get("section_hit@3")) / len(sub), 4) if sub else 0.0,
+        "section_mrr": round(_avg(sub, "section_mrr"), 4),
     }
 
 
@@ -124,7 +134,8 @@ def print_summary(summary: dict) -> None:
     o = summary["overall"]
     print(f"\n[agentic] 总体 n={o['n']}  recall@3={o['recall@3']:.3f}  MRR={o['mrr']:.3f}  "
           f"faithful={o['faithful_true_rate']:.3f}  两腿健康={o['both_healthy_rate']:.3f}  "
-          f"rewrites={o['rewrites_total']}  weak={o['weak_total']}  judge_fail={o['judge_fail']}")
+          f"rewrites={o['rewrites_total']}  weak={o['weak_total']}  judge_fail={o['judge_fail']}  "
+          f"section_hit@3={o['section_hit@3']:.3f}  section_mrr={o['section_mrr']:.3f}")
     print(f"  [agentic] grade 决策分布: {o.get('grade_basis_counts', {})}")
     for dim in ("difficulty", "has_history", "lang_target", "domain"):
         for val, s in summary[dim].items():
