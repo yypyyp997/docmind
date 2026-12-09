@@ -2,6 +2,7 @@
 批次七：merge_contexts——两轮检索结果合并（补救回环的结果层合并原语）。
 批次八：merge_contexts 重设计（后轮优先——ADR-005 跨查询分数不可比）
 + search_with_rerank 精排引擎三态（api/local/auto）与降级计数。
+批次十一：allowed_groups 分组权限白名单在召回链路的透传契约（SQL 层收窄）。
 
 分层 mock：hybrid_recall 依赖的 search 与 fulltext_search 全部 monkeypatch
 （不连库、不调 embedding/LLM）；settings 开关用 monkeypatch.setattr 即还原。
@@ -221,6 +222,82 @@ def test_hybrid_fuse_k_truncates_pool(monkeypatch):
     out, degraded = hybrid_recall("任意", vector_k=5, fulltext_k=0, fuse_k=3)
     assert degraded is False
     assert len(out) == 3                                  # 融合池截断到 fuse_k
+
+
+# ---------- 分组权限透传（批次十一 ACL）----------
+
+def test_hybrid_passes_allowed_groups_to_both_channels(monkeypatch):
+    """ACL：allowed_groups 原样传给向量与全文两条通道（SQL 层同源收窄）。"""
+    from retrieval import searcher
+    from storage import fulltext
+
+    captured: dict = {}
+
+    def fake_vec(*a, **kw):
+        captured["vec"] = kw
+        return [V("c1")]
+
+    def fake_ft(*a, **kw):
+        captured["ft"] = kw
+        return []
+    monkeypatch.setattr(searcher, "search", fake_vec)
+    monkeypatch.setattr(fulltext, "fulltext_search", fake_ft)
+    hybrid_recall("任意", vector_k=2, fulltext_k=2, fuse_k=2,
+                  allowed_groups=["public", "team"])
+    assert captured["vec"]["allowed_groups"] == ["public", "team"]
+    assert captured["ft"]["allowed_groups"] == ["public", "team"]
+
+def test_hybrid_allowed_groups_default_none(monkeypatch):
+    """不传 allowed_groups → 两通道收到 None（现行为，评估 harness 形态）"""
+    from retrieval import searcher
+    from storage import fulltext
+
+    captured: dict = {}
+
+    def fake_vec(*a, **kw):
+        captured["vec"] = kw
+        return []
+
+    def fake_ft(*a, **kw):
+        captured["ft"] = kw
+        return []
+    monkeypatch.setattr(searcher, "search", fake_vec)
+    monkeypatch.setattr(fulltext, "fulltext_search", fake_ft)
+    hybrid_recall("任意", vector_k=1, fulltext_k=1, fuse_k=1)
+    assert captured["vec"]["allowed_groups"] is None
+    assert captured["ft"]["allowed_groups"] is None
+
+def test_search_with_rerank_passes_allowed_groups(monkeypatch):
+    """search_with_rerank → hybrid_recall 的 allowed_groups 透传（混合路径）。"""
+    from retrieval import searcher
+
+    captured: dict = {}
+
+    def fake_hybrid(query, **kw):
+        captured.update(kw)
+        return [V("c1")], False
+    monkeypatch.setattr("retrieval.hybrid.hybrid_recall", fake_hybrid)
+    monkeypatch.setattr("retrieval.reranker.rerank", lambda q, docs, top_n=3: docs[:top_n])
+    monkeypatch.setattr(settings, "HYBRID_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_ENGINE", "api")
+    searcher.search_with_rerank("查询", recall_k=5, top_n=1, allowed_groups=["public"])
+    assert captured["allowed_groups"] == ["public"]
+
+def test_search_with_rerank_passes_allowed_groups_fallback(monkeypatch):
+    """开关关（纯向量回退路径）同样透传 allowed_groups。"""
+    from retrieval import searcher
+
+    captured: dict = {}
+
+    def fake_search(*a, **kw):
+        captured.update(kw)
+        return [V("c1")]
+    monkeypatch.setattr(searcher, "search", fake_search)
+    monkeypatch.setattr(settings, "HYBRID_ENABLED", False)
+    monkeypatch.setattr(settings, "RERANK_ENGINE", "api")
+    monkeypatch.setattr("retrieval.reranker.rerank", lambda q, docs, top_n=3: docs[:top_n])
+    searcher.search_with_rerank("查询", recall_k=5, top_n=1, allowed_groups=["team"])
+    assert captured["allowed_groups"] == ["team"]
 
 
 # ---------- search_with_rerank（开关 + 降级计数 + 精排引擎三态，批次八）----------

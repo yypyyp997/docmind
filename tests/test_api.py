@@ -2,11 +2,13 @@
 
 依赖：storage 测试隔离已就位（docmind_test 库）+ config.settings（API_KEY 开发模式为空 = 跳过认证）。
 注意：API_KEY 非空时需要带 X-API-Key 头——测试通过 monkeypatch 控制 API_KEY 状态。
+批次十一 ACL：档位判定矩阵 + 映射钥匙认证 + allowed_groups 透传 + 缓存键档位段。
 """
 import os
 
 import pytest
 from fastapi.testclient import TestClient
+from unittest.mock import patch, MagicMock
 
 from api.main import app
 
@@ -47,6 +49,147 @@ def test_search_auth_mode_correct_key(monkeypatch):
                        headers={"X-API-Key": "secret-key-123"})
     assert resp.status_code == 200
 
+# ---------- 批次十一 ACL：档位判定与检索过滤 ----------
+
+class TestACLClearance:
+    """批次十一：认证矩阵扩展 + 档位判定 + allowed_groups 透传 + 缓存键档位段。
+
+    开发模式（API_KEY 空）= public 档：dev 不再匿名全量（fail-safe 方向的默认）。
+    monkeypatch 直接改 settings 实例属性（与既有认证测试同款手法），测完自动还原。
+    """
+
+    def test_caller_clearance_matrix(self, monkeypatch):
+        """档位判定矩阵（api.main._caller_clearance）"""
+        import api.main as api_main
+        monkeypatch.setattr("api.main.API_KEY", "master-key")
+        monkeypatch.setattr(api_main.settings, "API_KEY_CLEARANCES",
+                            {"team-key-1": "team", "pub-key-1": "public"})
+        assert api_main._caller_clearance("master-key") == "restricted"
+        assert api_main._caller_clearance("team-key-1") == "team"
+        assert api_main._caller_clearance("pub-key-1") == "public"
+        assert api_main._caller_clearance("unknown") == "public"      # 未知 fail-safe
+        assert api_main._caller_clearance("") == "public"             # 匿名
+        assert api_main._caller_clearance("   ") == "public"          # 空白钥匙
+        monkeypatch.setattr("api.main.API_KEY", "")
+        assert api_main._caller_clearance("") == "public"             # 开发态
+        assert api_main._caller_clearance("anything") == "public"
+        monkeypatch.setattr(api_main.settings, "ACL_ENABLED", False)
+        assert api_main._caller_clearance("master-key") is None       # kill switch
+
+    def test_mapped_key_authenticates_and_maps_group(self, monkeypatch):
+        """映射钥匙：可认证（与主钥匙同权）+ 档位映射生效（team → public+team）"""
+        import api.main as api_main
+        monkeypatch.setattr("api.main.API_KEY", "master-key")
+        monkeypatch.setattr(api_main.settings, "API_KEY_CLEARANCES", {"team-key-1": "team"})
+        captured: dict = {}
+
+        def fake_search(query, top_k=5, doc_name=None, query_vector=None, allowed_groups=None):
+            captured["allowed_groups"] = allowed_groups
+            return []
+        monkeypatch.setattr("retrieval.searcher.search", fake_search)
+        resp = client.post("/api/search", json={"query": "深蹲", "use_rerank": False},
+                           headers={"X-API-Key": "team-key-1"})
+        assert resp.status_code == 200
+        assert captured["allowed_groups"] == ["public", "team"]
+
+    def test_unknown_key_still_rejected_in_auth_mode(self, monkeypatch):
+        """映射之外的不知名钥匙仍然 401（认证不放水）"""
+        import api.main as api_main
+        monkeypatch.setattr("api.main.API_KEY", "master-key")
+        monkeypatch.setattr(api_main.settings, "API_KEY_CLEARANCES", {"team-key-1": "team"})
+        resp = client.post("/api/search", json={"query": "深蹲"},
+                           headers={"X-API-Key": "other-key"})
+        assert resp.status_code == 401
+
+    def test_empty_key_header_never_passes_even_if_map_holds_empty(self, monkeypatch):
+        """空串守卫：映射含空钥匙也不会让匿名请求过认证（防映射事故放全量）"""
+        import api.main as api_main
+        monkeypatch.setattr("api.main.API_KEY", "master-key")
+        monkeypatch.setattr(api_main.settings, "API_KEY_CLEARANCES", {"": "team"})
+        resp = client.post("/api/search", json={"query": "深蹲"})
+        assert resp.status_code == 401
+
+    def test_dev_mode_search_passes_public_group(self, monkeypatch):
+        """开发模式：search 层收到 public 白名单（不再 None 全量）"""
+        captured: dict = {}
+
+        def fake_search(query, top_k=5, doc_name=None, query_vector=None, allowed_groups=None):
+            captured["allowed_groups"] = allowed_groups
+            return []
+        monkeypatch.setattr("retrieval.searcher.search", fake_search)
+        resp = client.post("/api/search", json={"query": "深蹲", "use_rerank": False})
+        assert resp.status_code == 200
+        assert captured["allowed_groups"] == ["public"]
+
+    def test_acl_kill_switch_disables_filtering(self, monkeypatch):
+        """ACL_ENABLED=False → 检索层收到 None（kill switch 回现行为）"""
+        import api.main as api_main
+        monkeypatch.setattr(api_main.settings, "ACL_ENABLED", False)
+        captured: dict = {}
+
+        def fake_search(query, top_k=5, doc_name=None, query_vector=None, allowed_groups=None):
+            captured["allowed_groups"] = allowed_groups
+            return []
+        monkeypatch.setattr("retrieval.searcher.search", fake_search)
+        resp = client.post("/api/search", json={"query": "深蹲", "use_rerank": False})
+        assert resp.status_code == 200
+        assert captured["allowed_groups"] is None
+
+    @patch("agent.graph._generate")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_ask_dev_mode_passes_public_group(self, mock_search, mock_gen):
+        """/api/ask：dev 档位 public → ask 的检索收到 public 白名单"""
+        mock_search.return_value = [
+            {"heading_path": "依赖注入", "content": "FastAPI 依赖注入系统", "page": None,
+             "doc_name": "features.md", "distance": 0.2}]
+        mock_gen.return_value = {"context_text": "[1] ...", "answer": "依赖注入是 [1]。",
+                                 "llm_error": ""}
+        resp = client.post("/api/ask", json={"question": "什么是依赖注入？"})
+        assert resp.status_code == 200
+        assert mock_search.call_args.kwargs["allowed_groups"] == ["public"]
+
+    @patch("agent.graph._generate")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_ask_master_key_no_filter(self, mock_search, mock_gen, monkeypatch):
+        """主钥匙 = restricted 全量：检索层收到 None（向后兼容）"""
+        monkeypatch.setattr("api.main.API_KEY", "master-key")
+        mock_search.return_value = [
+            {"heading_path": "依赖注入", "content": "FastAPI 依赖注入系统", "page": None,
+             "doc_name": "features.md", "distance": 0.2}]
+        mock_gen.return_value = {"context_text": "[1] ...", "answer": "依赖注入是 [1]。",
+                                 "llm_error": ""}
+        resp = client.post("/api/ask", json={"question": "什么是依赖注入？"},
+                           headers={"X-API-Key": "master-key"})
+        assert resp.status_code == 200
+        assert mock_search.call_args.kwargs["allowed_groups"] is None
+
+    @patch("agent.graph._generate")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_cache_key_includes_clearance_segment(self, mock_search, mock_gen, monkeypatch):
+        """缓存键带档位段：restricted 与 public 各自独立条目（restricted 不 replay 给低档）"""
+        import api.main as api_main
+        monkeypatch.setattr(api_main.settings, "RESPONSE_CACHE_ENABLED", True)
+        monkeypatch.setattr("storage.cache.cache_get", lambda key: None)
+        keys: list[str] = []
+        monkeypatch.setattr("storage.cache.cache_set",
+                            lambda key, value, ttl=None: keys.append(key))
+        mock_search.return_value = [
+            {"heading_path": "依赖注入", "content": "FastAPI 依赖注入系统", "page": None,
+             "doc_name": "features.md", "distance": 0.2}]
+        mock_gen.return_value = {"context_text": "[1] ...", "answer": "依赖注入是 [1]。",
+                                 "llm_error": ""}
+        # 第一发：开发态（API_KEY 空）= public 档
+        client.post("/api/ask", json={"question": "ACL缓存键分档测试问题"})
+        # 第二发：主钥匙 = restricted 档
+        monkeypatch.setattr("api.main.API_KEY", "master-key")
+        client.post("/api/ask", json={"question": "ACL缓存键分档测试问题"},
+                    headers={"X-API-Key": "master-key"})
+        assert len(keys) == 2
+        assert ":public:" in keys[0]
+        assert ":restricted:" in keys[1]
+        assert keys[0] != keys[1]
+
+
 # ---------- 校验与异常路径 ----------
 
 def test_search_validation_empty_query():
@@ -72,8 +215,6 @@ def test_documents_list_returns_list():
 
 
 # ---------- 问答端点（agent 层接入） ----------
-
-from unittest.mock import patch, MagicMock
 
 
 class TestAskEndpoint:

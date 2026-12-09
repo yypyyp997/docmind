@@ -9,7 +9,8 @@
 设计要点：
     1. doc_name = 相对 docs/kb 的 POSIX 路径（如 team/mcp-en/mcp-intro.md），全局结构化唯一。
        旧实现 doc_name 跟随传入目录（相对 base），同一文件换目录即换名、跨域同名互相覆盖——已废弃。
-    2. 分组 = doc_name 首段（public/team/restricted）；批次八 ACL 按该前缀鉴权。
+    2. 分组 = doc_name 首段（public/team/restricted）；批次十一 ACL 按该前缀鉴权
+       （ADR-008：检索层 SQL 白名单收窄，api 层档位→分组映射）。
        不在分组目录下的语料文件一律跳过并列出，不静默入库。
     3. 全量重建以磁盘为唯一事实源：清空 documents/chunks 后重建，顺带清掉历史漂移行
        （如旧路径残留 tutorial\\testing.md）。清库是破坏性操作：--rebuild 必须搭配 --yes 才执行。

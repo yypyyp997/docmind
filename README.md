@@ -1,7 +1,7 @@
 # DocMind · 企业文档智能问答
 [![CI](https://github.com/yypyyp997/docmind/actions/workflows/ci.yml/badge.svg)](https://github.com/yypyyp997/docmind/actions/workflows/ci.yml)
 
-面向企业文档场景的 RAG + Agent 智能问答系统：多格式文档解析 → 结构感知切分 → 向量检索（pgvector）→ 重排 → 引用溯源回答。
+面向企业文档场景的 RAG + Agent 智能问答系统：多格式文档解析 → 结构感知切分 → 向量检索（pgvector）→ 重排 → 引用溯源回答，检索侧分组权限（public/team/restricted 档位 ACL，见 ADR-008）。
 
 技术栈：LangGraph · PostgreSQL + pgvector · Redis（后期） · DashScope（qwen-max / text-embedding-v4 / gte-rerank）· MCP（后期） · Docker
 

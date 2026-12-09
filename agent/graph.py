@@ -109,6 +109,8 @@ class QAState(TypedDict):
                                      # arbiter_error_fallback/no_score_fail_open；kill switch 关 = ""）
     query_vector: list[float] | None  # 问题向量（复用：知识库检索 + 会话召回；改写后的新查询重新向量化）
     history: list[dict]              # 装配好的对话历史 [{"role","content"}]
+    allowed_groups: list[str] | None  # 可见分组前缀白名单（批次十一 ACL；None = 不过滤，
+                                     # 检索节点原样透传 recall 层，SQL 层收窄）
     context_text: str                # 编号后的检索内容文本（已清洗）
     answer: str                      # LLM 生成的答案原文
     sources: list[dict]              # 溯源结构（引用解析结果）
@@ -136,6 +138,7 @@ def _retrieve(state: QAState) -> dict:
         top_n=state["top_k"],
         doc_name=state["doc_name"] or None,
         query_vector=reused_vector,
+        allowed_groups=state.get("allowed_groups"),
     )
     previous = state.get("contexts") or []
     if previous:
@@ -646,8 +649,13 @@ def build_graph():
 
 def ask(question: str, doc_name: str = "", top_k: int | None = None,
         query_vector: list[float] | None = None,
-        history: list[dict] | None = None) -> QAState:
-    """阻塞问答入口：graph.invoke 跑完整图，返回终态（/api/ask stream=false）。"""
+        history: list[dict] | None = None,
+        allowed_groups: list[str] | None = None) -> QAState:
+    """阻塞问答入口：graph.invoke 跑完整图，返回终态（/api/ask stream=false）。
+
+    allowed_groups（批次十一 ACL）：可见分组前缀白名单，None = 不过滤（默认，
+    评估 harness 与既有调用方的现行为）；api 层按调用方档位传入。
+    """
     graph = build_graph()
     result = graph.invoke({
         "question": question,
@@ -661,6 +669,7 @@ def ask(question: str, doc_name: str = "", top_k: int | None = None,
         "grade_basis": "",
         "query_vector": query_vector,
         "history": history or [],
+        "allowed_groups": allowed_groups,
         "context_text": "",
         "answer": "",
         "sources": [],
@@ -673,6 +682,7 @@ def ask(question: str, doc_name: str = "", top_k: int | None = None,
 def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
                query_vector: list[float] | None = None,
                history: list[dict] | None = None,
+               allowed_groups: list[str] | None = None,
                session_id: str = ""):
     """流式问答入口：消费 graph.stream 的多模式事件，逐个产出 api 层事件 dict。
 
@@ -708,6 +718,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
             "grade_basis": "",
             "query_vector": query_vector,
             "history": history,
+            "allowed_groups": allowed_groups,
             "context_text": "",
             "answer": "",
             "sources": [],
