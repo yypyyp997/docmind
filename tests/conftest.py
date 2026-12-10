@@ -18,6 +18,10 @@ import os
 
 # 顺序是承重墙：先设 ENV，再 import settings（单例只实例化一次）
 os.environ.setdefault("ENV", "test")
+# 测试与本地 .env 解耦（批次十二）：.env 现在可能配了真实 API_KEY（生产/手动验证
+# 用）——环境变量优先于 .env，这里显式钉空 = 套件恒为开发模式；需要认证态的
+# 用例自行 monkeypatch api.main.API_KEY（既有认证测试就是这么做的）
+os.environ["API_KEY"] = ""
 
 import pytest
 

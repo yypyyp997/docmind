@@ -32,6 +32,14 @@
 - ask/search 按调用方档位把可见分组白名单传进检索层（SQL 前缀过滤，两条召回
   通道同源收窄）；ACL_ENABLED=False 或评估 harness 直连 agent 层 = 不过滤（现行为）
 - 响应缓存键加档位段——restricted 的答案不能 replay 给低档位调用方
+
+批次十二（会话越权校验，ADR-009）：
+- 会话归属登记 chat_sessions（owner = 调用方身份 key:哈希 / anon）；续会话
+  先验归属：不是你的 → 404（不泄露存在性）；查无归属行（存量旧会话/捏造 ID）
+  → 同样 404（fail-closed，宁可作废不可越权）
+- 校验在 api_ask 分叉之前——阻塞/流式/缓存重放三条路径单点覆盖；被拒请求
+  在 embedding 调用之前返回（不花冤枉钱）
+- SESSION_OWNERSHIP_ENABLED 总开关（关 = 现行为）；存储失败按拒绝处理
 """
 import hashlib
 import json
@@ -320,16 +328,26 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
     """
     from agent.graph import ask, ask_stream
     from storage.cache import cache_get, cache_set, get_kb_version, incr_counter
-    from storage.chat_store import assemble_history, new_session_id, save_exchange
+    from storage.chat_store import (assemble_history, bind_session_owner,
+                                    get_session_owner, new_session_id, save_exchange)
     from storage.embedder import embed_texts
     from storage.usage import (STATS_CACHE_HITS, STATS_DEGRADED,
                                STATS_EMPTY_RETRIEVAL, STATS_INJECTION_FLAGGED,
                                record_usage)
 
-    query_vector = embed_texts([req.question.strip()])[0]
-    history = assemble_history(req.session_id, query_vector) if req.session_id else []
-    session_id = req.session_id or new_session_id()
     key_id = _caller_key_id(x_api_key)
+    # ---- 会话归属（批次十二，ADR-009）：续会话先验归属（404 不泄露存在性），
+    # 新会话登记归属；校验放在 embedding 之前，被拒请求不花模型调用 ----
+    if req.session_id and settings.SESSION_OWNERSHIP_ENABLED:
+        if get_session_owner(req.session_id) != key_id:
+            logger.warning("会话越权拒绝", extra={
+                "event": "session_forbidden", "session_fp": req.session_id[:8]})
+            raise HTTPException(status_code=404, detail="会话不存在或无权访问")
+    session_id = req.session_id or new_session_id()
+    if settings.SESSION_OWNERSHIP_ENABLED:
+        bind_session_owner(session_id, key_id)    # 新会话登记；续会话幂等不覆盖
+    query_vector = embed_texts([req.question.strip()])[0]
+    history = assemble_history(session_id, query_vector) if req.session_id else []
     clearance = _caller_clearance(x_api_key)          # 批次十一 ACL：调用方档位
     allowed_groups = groups_for_clearance(clearance)  # None = 不过滤（ACL 关或 restricted 满档）
     request_id = request_id_var.get()   # 流式段在新任务里执行，需显式恢复请求上下文
