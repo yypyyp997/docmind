@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     # restricted（全量，向后兼容）；匿名/开发态 = public。.env 示例（JSON）：
     # API_KEY_CLEARANCES={"k-team":"team","k-pub":"public"}
     ACL_ENABLED: bool = True                 # 检索分组权限总开关（kill switch：关 = 任何调用方全量可见，现行为）
+    SESSION_OWNERSHIP_ENABLED: bool = True   # 会话归属校验总开关（批次十二，ADR-009；关 = 现行为：任何调用方可续任意会话）
     DOCS_BASE_DIR: str = str(Path(__file__).resolve().parent.parent / "docs" / "official")
 
     # ---- 日志 ----

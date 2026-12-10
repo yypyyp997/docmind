@@ -10,6 +10,8 @@
 - 向量复用：user 消息的向量 = 知识库检索已算好的问题向量（零额外调用）；
   assistant 消息入库时单独向量化（用户可能引用回答原文追问）
 - 会话隔离：召回范围严格限定 session_id 内——跨会话是隐私边界
+- 会话归属（批次十二，ADR-009）：归属登记在 chat_sessions 表（owner = 调用方
+  身份），续会话先验归属再装配——session_id 本身不再是有凭即入的钥匙
 """
 from config.settings import settings
 from storage.db import get_connection
@@ -25,6 +27,46 @@ def new_session_id() -> str:
     """生成会话 ID（服务端生成，客户端回传即可续会话）。"""
     import uuid
     return uuid.uuid4().hex
+
+def bind_session_owner(session_id: str, owner: str) -> bool:
+    """登记会话归属（批次十二，ADR-009）：新会话创建时调用。
+
+    幂等不覆盖：ON CONFLICT DO NOTHING——续会话重复登记是无害 no-op，
+    已有归属永不被后来者改写（改写即越权）。
+    失败返回 False 不抛异常（记忆层降级契约延续）：归属行缺失 → 该会话
+    后续续会话会被 fail-closed 拒绝（一次性会话），当前问答主链路不受影响。
+    """
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO chat_sessions (session_id, owner)
+                       VALUES (%s, %s)
+                       ON CONFLICT (session_id) DO NOTHING""",
+                    (session_id, owner),
+                )
+        return True
+    except Exception as e:
+        logger.warning("会话归属登记失败: %s", e)
+        return False
+
+def get_session_owner(session_id: str) -> str | None:
+    """查会话归属：存在 → owner；查无此行（含存储失败）→ None。
+
+    None 一律按拒绝处理（fail-closed：宁可拒服务不可越权）——调用方
+    api 层对 None 与不匹配同样返回 404，不区分"不存在"与"无权"。"""
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT owner FROM chat_sessions WHERE session_id = %s",
+                    (session_id,),
+                )
+                row = cur.fetchone()
+        return row[0] if row else None
+    except Exception as e:
+        logger.warning("会话归属查询失败: %s", e)
+        return None
 
 def save_exchange(session_id: str, question: str, answer: str,
                   query_vector: list[float] | None) -> bool:

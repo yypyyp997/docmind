@@ -71,3 +71,20 @@ def test_answer_embed_failure_still_persists(monkeypatch):
     monkeypatch.setattr(chat_store, "embed_texts", broken)
     assert chat_store.save_exchange(sid, "问", "答", None) is True
     assert len(chat_store.get_recent(sid, limit=2)) == 2
+
+
+# ---------- 会话归属（批次十二，ADR-009）----------
+
+def test_bind_and_get_session_owner_roundtrip():
+    """登记 → 查询闭环；未登记的会话查归属 = None（按拒绝处理）"""
+    sid = chat_store.new_session_id()
+    assert chat_store.get_session_owner(sid) is None
+    assert chat_store.bind_session_owner(sid, "key:abc123") is True
+    assert chat_store.get_session_owner(sid) == "key:abc123"
+
+def test_bind_idempotent_never_overwrites():
+    """幂等不覆盖：已有归属永不被后来者改写（改写即越权）"""
+    sid = chat_store.new_session_id()
+    chat_store.bind_session_owner(sid, "key:first")
+    chat_store.bind_session_owner(sid, "key:attacker")
+    assert chat_store.get_session_owner(sid) == "key:first"

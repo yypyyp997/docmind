@@ -5,6 +5,7 @@
 批次十一 ACL：档位判定矩阵 + 映射钥匙认证 + allowed_groups 透传 + 缓存键档位段。
 """
 import os
+import uuid
 
 import pytest
 from fastapi.testclient import TestClient
@@ -344,4 +345,71 @@ class TestAskStreamEndpoint:
         prompt = mock_llm.call_args.kwargs["messages"][0]["content"][0]["text"]
         assert "依赖注入是什么？" in prompt              # 第一轮问题进提示词
         assert "依赖注入是 FastAPI 核心机制" in prompt   # 第一轮回答进提示词
+
+
+# ---------- 批次十二：会话归属校验（ADR-009） ----------
+
+class TestSessionOwnership:
+    """A 钥匙建的会话，B 钥匙续不得（404 不泄露存在性）；自己续正常；
+    无归属行的会话（存量旧会话/揑造 ID）fail-closed；开关关 = 现行为。"""
+
+    def _ask(self, question, session_id="", api_key=""):
+        with patch("storage.embedder.embed_texts") as mock_embed, \
+             patch("dashscope.MultiModalConversation.call") as mock_llm, \
+             patch("retrieval.searcher.search_with_rerank") as mock_search:
+            mock_embed.return_value = [[0.1] * 1024]
+            mock_search.return_value = [
+                {"heading_path": "依赖注入", "content": "FastAPI 依赖注入系统", "page": None,
+                 "doc_name": "features.md", "distance": 0.2}]
+            mock_llm.return_value = MagicMock(
+                status_code=200,
+                output=MagicMock(choices=[MagicMock(
+                    message=MagicMock(content=[{"text": "回答\n来源: [1]"}]))]),
+            )
+            headers = {"X-API-Key": api_key} if api_key else {}
+            return client.post("/api/ask",
+                               json={"question": question, "session_id": session_id},
+                               headers=headers)
+
+    def test_owner_can_continue_own_session(self, monkeypatch):
+        monkeypatch.setattr("api.main.API_KEY", "master-key")
+        resp = self._ask("第一问", api_key="master-key")
+        assert resp.status_code == 200
+        sid = resp.json()["session_id"]
+        resp2 = self._ask("第二问", session_id=sid, api_key="master-key")
+        assert resp2.status_code == 200
+
+    def test_foreign_key_cannot_continue_others_session(self, monkeypatch):
+        """A 建会话，B（另一把有效钥匙）续 → 404（与"不存在"同响应，不泄露存在性）。"""
+        import api.main as api_main
+        monkeypatch.setattr("api.main.API_KEY", "master-key")
+        # B 必须是持有效钥匙的调用方：注册进映射表，让它穿过认证层到达归属校验
+        monkeypatch.setattr(api_main.settings, "API_KEY_CLEARANCES", {"other-key": "restricted"})
+        sid = self._ask("第一问", api_key="master-key").json()["session_id"]
+        resp = self._ask("偷看", session_id=sid, api_key="other-key")
+        assert resp.status_code == 404
+
+    def test_session_without_owner_row_is_rejected(self, monkeypatch):
+        """无归属行的会话（存量旧会话/揑造 ID）fail-closed → 404"""
+        monkeypatch.setattr("api.main.API_KEY", "master-key")
+        fake_sid = uuid.uuid4().hex                       # 从未有过的会话 ID
+        resp = self._ask("续一个不存在的会话", session_id=fake_sid, api_key="master-key")
+        assert resp.status_code == 404
+
+    def test_ownership_switch_off_restores_legacy(self, monkeypatch):
+        """kill switch 关：无归属行的会话也能续（现行为回退）"""
+        import api.main as api_main
+        monkeypatch.setattr("api.main.API_KEY", "master-key")
+        monkeypatch.setattr(api_main.settings, "SESSION_OWNERSHIP_ENABLED", False)
+        fake_sid = uuid.uuid4().hex
+        resp = self._ask("开关关续会话", session_id=fake_sid, api_key="master-key")
+        assert resp.status_code == 200
+
+    def test_dev_mode_anon_can_continue_anon_session(self):
+        """dev 模式（API_KEY 空）：匿名身份共享——匿名可续匿名会话（文档标注行为）"""
+        resp = self._ask("第一问")
+        assert resp.status_code == 200
+        sid = resp.json()["session_id"]
+        resp2 = self._ask("第二问", session_id=sid)
+        assert resp2.status_code == 200
 
