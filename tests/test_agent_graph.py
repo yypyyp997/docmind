@@ -30,6 +30,10 @@
 批次十一（ACL）mock 约定：
 - allowed_groups 进初始 state 并透传 search_with_rerank：默认 None（不过滤，
   评估 harness 数字不变的对照保证），显式传入时原样透传（kwargs 捕获断言）
+
+批次十三（margin 快过）mock 约定：
+- 异分数夹具 _vari（zip 逐位打分）——现有 _scored 统一分 = 分差 0，margin 天然
+  不触发，既有边缘带用例语义不变；边界用例以浮点原值注入阈值钉 >= 语义
 """
 from unittest.mock import patch, MagicMock
 
@@ -432,6 +436,121 @@ class TestRetrievalGrade:
         assert result["rewrites"] == 1
         assert result["weak_retrieval"] is False
         assert result["grade_basis"] == "fast_pass"                 # 二轮 0.9 快速通道
+
+
+class TestGradeMargin:
+    """批次十三：边缘带 margin 快过（ADR-005 升级触发器 1 结案）。
+
+    相对信号补绝对分数的缺：边缘带内 top1-top2 分差 ≥ GRADE_MARGIN_MIN →
+    检索“拿得准”，免仲裁直接判好（fast_pass_margin，零 LLM）。阈值 0.10 由
+    62 条金标准离线重跑校准（快过 9 例三代存档逐例零结果差）；分数并列
+    （分差 0）= 拿不准，照走仲裁。GRADE_MARGIN_ENABLED 关 = 批次八行为；
+    GRADE_ARBITER_ENABLED 关 = 批次七行为复现档，margin 惰性。"""
+
+    def _vari(self, scores):
+        """异分数夹具（现有 _scored 只打统一分，margin 需要分差）。"""
+        return [dict(c, rerank_score=s) for c, s in zip(CTX + CTX, scores)]
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_margin_fast_pass_skips_arbiter(self, mock_search, mock_llm_call):
+        """边缘带 + 分差 ≥ 0.10 → 直接判好，仲裁零调用（触发器 1 的省调用目标）。"""
+        mock_search.return_value = self._vari([0.30, 0.12, 0.10])
+        mock_llm_call.return_value = _mock_llm("膝盖对准脚尖 [1]。")
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert mock_search.call_count == 1
+        assert mock_llm_call.call_count == 1                        # 仅生成，仲裁零调用
+        assert result["weak_retrieval"] is False
+        assert result["grade_basis"] == "fast_pass_margin"
+        assert result["rewrites"] == 0
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_margin_below_threshold_goes_to_arbiter(self, mock_search, mock_llm_call):
+        """边缘带 + 分差不足 → 照走仲裁（0.05 分差拿不准，不改判定面）。"""
+        mock_search.return_value = self._vari([0.30, 0.25])
+        mock_llm_call.side_effect = [
+            _arbiter(True),                                         # 仲裁：能回答
+            _mock_llm("膝盖对准脚尖 [1]。"),                         # 生成
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert mock_llm_call.call_count == 2                        # 仲裁 + 生成
+        assert result["grade_basis"] == "arbiter:answerable"
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_margin_boundary_equal_passes(self, mock_search, mock_llm_call, monkeypatch):
+        """边界语义 ≥：分差恰等于 GRADE_MARGIN_MIN → 快过。
+
+        阈值用 0.30-0.20 的浮点原值注入，钉住 >= 语义而不赌浮点运气。"""
+        monkeypatch.setattr(settings, "GRADE_MARGIN_MIN", 0.30 - 0.20)
+        mock_search.return_value = self._vari([0.30, 0.20])
+        mock_llm_call.return_value = _mock_llm("膝盖对准脚尖 [1]。")
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert result["grade_basis"] == "fast_pass_margin"
+        assert mock_llm_call.call_count == 1
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_single_score_no_margin_goes_to_arbiter(self, mock_search, mock_llm_call):
+        """单条结果无第二名 → 无 margin 信号 → 照走仲裁（不赌孤证）。"""
+        mock_search.return_value = self._vari([0.30])
+        mock_llm_call.side_effect = [
+            _arbiter(True),
+            _mock_llm("膝盖对准脚尖 [1]。"),
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert result["grade_basis"] == "arbiter:answerable"
+        assert mock_llm_call.call_count == 2
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_margin_duplicate_top_scores_goes_to_arbiter(self, mock_search, mock_llm_call):
+        """分数并列（top1 = top2）→ 分差 0 = 拿不准 → 照走仲裁。"""
+        mock_search.return_value = self._vari([0.30, 0.30, 0.10])
+        mock_llm_call.side_effect = [
+            _arbiter(True),
+            _mock_llm("膝盖对准脚尖 [1]。"),
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert result["grade_basis"] == "arbiter:answerable"
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_margin_switch_off_keeps_arbiter(self, mock_search, mock_llm_call, monkeypatch):
+        """kill switch 关：分差再大也照走仲裁（批次八行为原样）。"""
+        monkeypatch.setattr(settings, "GRADE_MARGIN_ENABLED", False)
+        mock_search.return_value = self._vari([0.30, 0.12])
+        mock_llm_call.side_effect = [
+            _arbiter(True),
+            _mock_llm("膝盖对准脚尖 [1]。"),
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert result["grade_basis"] == "arbiter:answerable"
+        assert mock_llm_call.call_count == 2
+
+    @patch("dashscope.MultiModalConversation.call")
+    @patch("retrieval.searcher.search_with_rerank")
+    def test_margin_inert_when_arbiter_switch_off(self, mock_search, mock_llm_call, monkeypatch):
+        """仲裁开关关 = 批次七行为复现档：margin 惰性（分差 0.18 也不触发，
+        0.3 落阈值判定 < 0.35 → 判弱补救）——A/B 归因基线不被污染。"""
+        monkeypatch.setattr(settings, "GRADE_ARBITER_ENABLED", False)
+        mock_search.side_effect = [self._vari([0.30, 0.12]), _scored(CTX, 0.9)]
+        mock_llm_call.side_effect = [
+            _mock_llm("深蹲 膝盖 保护 要点"),                        # 补救改写（无仲裁）
+            _mock_llm("膝盖对准脚尖 [1]。"),                         # 生成
+        ]
+        from agent.graph import ask
+        result = ask("深蹲要注意什么？")
+        assert result["grade_basis"] == "fast_pass"                 # 二轮 0.9 快速通道
+        assert result["rewrites"] == 1
+        assert mock_llm_call.call_count == 2                        # 改写 + 生成，仲裁零调用
 
 class TestMultiTurn:
     @patch("dashscope.MultiModalConversation.call")

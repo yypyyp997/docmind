@@ -74,6 +74,8 @@ class Settings(BaseSettings):
     GRADE_ARBITER_ENABLED: bool = True      # 边缘带 LLM 仲裁开关（关 = 纯阈值判定，批次七行为，A/B 归因用）
     GRADE_PASS_HIGH: float = Field(0.5, ge=0, le=1)    # 快速通过上限：max 精排分 ≥ 此值不判弱（不吃 LLM）
     GRADE_EDGE_LOW: float = Field(0.10, ge=0, le=1)    # 快速否决下限：max 精排分 < 此值直接判弱（深度噪声，不吃 LLM）
+    GRADE_MARGIN_ENABLED: bool = True       # 边缘带 margin 快过开关（批次十三，ADR-005 触发器 1 结案；关 = 全部边缘带走仲裁，批次八行为）
+    GRADE_MARGIN_MIN: float = Field(0.10, ge=0, le=1)  # 快过分差：边缘带内 top1-top2 ≥ 此值免仲裁（62 条金标准离线重跑校准：快过 9 例三代存档逐例零结果差）
     RETRIEVAL_GRADE_THRESHOLD: float = Field(0.35, ge=0, le=1)  # 阈值判定：批次八起仅作仲裁失败回退 / 仲裁关闭时的判定（批次六校准前提已被批次七数据推翻，保留为已知基线）
 
     # ---- 精排引擎（批次八：ADR-006）----
