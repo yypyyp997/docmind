@@ -69,6 +69,14 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
   判定类 LLM 调用锁采样：gs-048 探针实测，默认温度下同一输入三次判定
   [True, False, False]，评估尺子与线上行为都不可复现。生成类调用（浓缩/改写/
   问答生成）保持端点默认不动——判定与生成的采样策略分层，也不给检索链路引入新变量
+
+批次十三（margin 相对信号快过，ADR-005 升级触发器 1 结案）：
+- 边缘带内 top1-top2 分差 ≥ GRADE_MARGIN_MIN → 免仲裁直接判好（fast_pass_margin）——
+  绝对分数不可校准（批次七 24:4 教训），但相对分差是“检索拿得准”的信号；62 条
+  金标准离线重跑校准阈值 0.10：快过 9 例三代存档逐例核对与现行为零结果差，
+  gs-053（margin 0.078，b11 改写真有收益）留在仲裁路径。GRADE_MARGIN_ENABLED
+  总开关（关 = 批次八行为）；GRADE_ARBITER_ENABLED=False 时 margin 惰性
+  （批次七行为复现档不被污染）
 """
 import json
 import re
@@ -455,6 +463,8 @@ def _grade(state: QAState) -> dict:
       空 → 弱（empty）；max ≥ GRADE_PASS_HIGH → 好（fast_pass）；
       max < GRADE_EDGE_LOW → 弱（fast_fail，深度噪声连仲裁都省）；
       无分数（精排降级）→ 不判弱（no_score_fail_open，批次七 fail-open 契约不变）
+    - 边缘带 margin 快过（批次十三）：top1-top2 分差 ≥ GRADE_MARGIN_MIN → 好
+      （fast_pass_margin，零 LLM——仅在仲裁开启时生效，批次七复现档不受影响）
     - 边缘带 → LLM 仲裁（这批切片能否回答；REWRITE_MODEL 轻模型 1 次调用）；
       仲裁失败回退批次七阈值语义（arbiter_error_fallback）——已知基线，不新造行为
     - GRADE_ARBITER_ENABLED=False → 纯阈值判定（threshold，批次七行为，A/B 归因用）
@@ -482,6 +492,17 @@ def _grade(state: QAState) -> dict:
         if weak:
             _log_weak("threshold", len(contexts), state.get("search_query"))
         return {"weak_retrieval": weak, "grade_basis": "threshold"}
+    # ---- 批次十三（ADR-005 触发器 1 结案）：边缘带 margin 快过 ----
+    # top1-top2 分差大 = 检索拿得准的相对信号（绝对分数不可校准，批次七教训）。
+    # 阈值 0.10 由 62 条金标准离线重跑校准：快过 9 例三代存档逐例核对全部与
+    # 现行为零结果差；gs-053（margin 0.078，改写真有收益）留在仲裁路径。
+    # 放在仲裁开关分支之后：GRADE_ARBITER_ENABLED=False 是批次七行为复现档，
+    # margin 不参与（A/B 归因基线不被污染）。本地精排降级时分数尺度不同，
+    # 阈值按 gte-rerank 校准（与既有带宽阈值同一局限，见 ADR-005 修订记录）。
+    ranked = sorted(present, reverse=True)
+    if (settings.GRADE_MARGIN_ENABLED and len(ranked) >= 2
+            and ranked[0] - ranked[1] >= settings.GRADE_MARGIN_MIN):
+        return {"weak_retrieval": False, "grade_basis": "fast_pass_margin"}
     verdict, arb_usage = _arbiter_answerable(
         state.get("search_query") or state["question"], contexts)
     usage = _merge_usage(state.get("usage"), arb_usage)

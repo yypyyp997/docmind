@@ -128,5 +128,48 @@ d. 全量 LLM grade（每轮检索都判一次）
   浓缩/改写未锁温的采样运气成分，单例翻转不作跨轮可比依据）、
   gs-048 内容等效、gs-070 排名墙。
 
+## 修订记录（批次十三，2026-12-10：margin 相对信号快过——升级触发器 1 结案）
+
+**数据前提（触发器 1 的验证）：62 条单轮金标准离线重跑精排（round-1 干净分数，无改写污染）。**
+边缘带 42/62 例，margin（top1-top2 分差）确有可分性：margin ≥ 0.10 的 9 例中 8 例金块
+在场、唯一缺席 gs-054 三代存档仲裁均判"能答"不改写；≥ 0.20 的 3 例全对；缺席案例
+margin 最高 0.167。反例定阈值：gs-053 margin 0.078 距 0.08 仅 0.002，而 b11 其改写
+真把金块救回（0.0→rank1）——抖动即可误吃；取 **0.10** 留余量。快过 9 例经三代存档
+逐例核对：7 例仲裁本就判"能答"不改写、gs-055 改写为无操作、gs-054 仲裁判"能答"——
+全部零结果差。
+
+**决策（grade 节点，三件事）：**
+1. 边缘带内且 ≥2 个分数时，top1-top2 ≥ GRADE_MARGIN_MIN(0.10) → 判好，grade_basis =
+   `fast_pass_margin`；单分数 / 分数并列（分差 0）/ 分差不足 → 仲裁原路径不动。
+2. 放在 GRADE_ARBITER_ENABLED 分支之后：仲裁开关关 = 批次七行为复现档，margin 惰性
+   （A/B 归因基线不被污染）；GRADE_MARGIN_ENABLED 总开关（关 = 批次八行为）。
+3. 阈值按 gte-rerank 分数尺度校准；本地 cross-encoder 降级时分数尺度不同——与既有
+   带宽阈值（PASS_HIGH/EDGE_LOW）同一既有局限，不新增恶化。
+
+明确不做：结果多样性信号、按文档去重的 margin、动态阈值。0.05 档数据已录：省 17 例
+但会碰 gs-053，不取；降阈值 = 改配置无需改代码，留作后续观察。
+
+**验证记录（2026-12-10）：**
+1. ast 3/3；快照 pytest **277 passed + 1 skipped**（批次十二基线 270+1 +
+   TestGradeMargin 7 例：快过免仲裁 / 分差不足 / 边界 ≥（浮点原值注入钉语义）/ 
+   单分数 / 并列 / 总开关关 / 仲裁关惰性）。现有测试零改动：其分数夹具统一分
+   = 分差 0，margin 天然不触发。
+2. 对照对账（golden_golden_after_b13 / agentic_agentic_after_b13 vs b11 存档）：
+   - golden rerank 61/62 逐例一致，1 例 gs-025 rank 5→4 相邻换位（与批次十一对账
+     同款服务端排序抖动；harness 直调检索，margin 不涉及）
+   - agentic：grade_basis 分布 arbiter:answerable 39→30、arbiter:insufficient 8→6、
+     fast_pass_margin 0→10——**边缘带仲裁调用 47→36（-11）**；weak 8→6；rewrites
+     27→24；recall@3 0.8542→0.8681、mrr 0.8032→0.8194、section_hit@3 0.6528→0.6806
+     （净微正，噪声带内）；faithful 1.0→0.9861
+   - fast_pass_margin 10 例逐例核对：8 例与 b11 零结果差（纯省调用）、gs-055 无操作
+     改写被跳过（结果与 b11 逐字一致）、gs-061 二轮换标（结果不变）——零 margin
+     归因回归
+   - 翻转归因（basis 证据链）：doc 在场→缺席唯一 1 例 gs-034（basis=arbiter:insufficient，
+     margin 未触发；该案例 b10→b11 亦翻转，已知采样噪声）；faithful 翻转 gs-066
+     （金块被改写救回后答案变化，judge 抓 1 条不支持陈述；margin 未触发）；多轮
+     recall@3 0.7→0.9（gs-066/069 被改写救回，margin 未触发）
+   - gs-053 守卫成立：仍走改写且救回（fast_pass rw1，r@3=1.0）
+3. 验收结论：全部验收线达标，**升级触发器 1 结案**（触发器 2 已于批次九证伪结案）。
+
 
 
