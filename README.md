@@ -1,7 +1,7 @@
 # DocMind · 企业文档智能问答
 [![CI](https://github.com/yypyyp997/docmind/actions/workflows/ci.yml/badge.svg)](https://github.com/yypyyp997/docmind/actions/workflows/ci.yml)
 
-面向企业文档场景的 RAG + Agent 智能问答系统：多格式文档解析 → 结构感知切分 → 向量检索（pgvector）→ 重排 → 引用溯源回答，检索侧分组权限（public/team/restricted 档位 ACL，见 ADR-008）与会话归属校验（跨钥匙续会话拒绝，见 ADR-009）。
+面向企业文档场景的 RAG + Agent 智能问答系统：多格式文档解析 → 结构感知切分 → 向量检索（pgvector）→ 重排 → 引用溯源回答，检索侧分组权限（public/team/restricted 档位 ACL，见 ADR-008）、会话归属校验（跨钥匙续会话拒绝，见 ADR-009），数据面企业化：PG 连接池（并发下连接复用与封顶）与流式断开止损记账（见 ADR-010）。
 
 技术栈：LangGraph · PostgreSQL + pgvector · Redis（后期） · DashScope（qwen-max / text-embedding-v4 / gte-rerank）· MCP（后期） · Docker
 
@@ -15,6 +15,7 @@
 - 中文样式名兼容性：仅适配 "Heading N"/"标题 N"/"Title" 三种样式名，其他样式视为正文
 - MCP 宿主兼容性：AutoClaw 面板显示 offline（宿主适配问题），但 server 经官方 mcp SDK 客户端全协议验证通过（握手/发现/调用全通）；Claude Desktop 接入待测
 - 测试库隔离：新建数据库需手动启用 pgvector 扩展（CREATE EXTENSION vector）——计划并入 init_tables 自动化
+- 检索单元为章节内片段（标题分章、超长章节再切段带 overlap）：小节检索单元（整章节为检索单位）评估后明确不做——长章节嵌入稀释风险 + 全量重嵌与十三批基线重置成本，目标面实测仅 14/72 且部分为排名墙已定档；如需补救，候选为检索后小节聚合扩展（不动切分/不重嵌，见 ADR-005 修订记录）
 
 ## 路线图
 - [x] Phase 0 骨架与立项
@@ -42,3 +43,9 @@ for b in blocks:
 
 ## 评估
 见 [evaluation/](evaluation/) —— 评估驱动迭代，每期基线对照（Phase 3 后补充）。
+
+## 运维
+数据备份与恢复见 ADR-011（备份即演练：每份备份落盘即自动恢复到临时库逐表对账，清单记 SHA-256 与演练状态）：
+- 备份：`python scripts/backup_db.py`（pg_dump 自定义格式 + manifest 清单 + 语料 docs/kb 同刻打包 + GFS 分代保留 日7/周4/月2；`--list` 查库存）
+- 恢复：`python scripts/restore_db.py backups/<文件>.dump`（先验清单 SHA-256，恢复到临时验证库，行数+内容指纹逐表对账，通过后自动清理）
+- 覆盖本尊库：`python scripts/restore_db.py backups/<文件>.dump --target docmind --yes`（双确认；覆盖前自动备份当前状态作安全网；需先停 API 容器）
