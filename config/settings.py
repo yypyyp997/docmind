@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "postgresql://docmind:***@localhost:15432/docmind"
     TEST_DATABASE_URL: str = "postgresql://docmind:***@localhost:15432/docmind_test"
     ENV: str = "dev"                         # "dev" = 开发库 / "test" = 测试库
+    DB_POOL_ENABLED: bool = True             # PG 连接池总开关（批次十四，兑现 db.py 欠条；关 = 每次独立直连，原行为）
+    DB_POOL_MIN: int = Field(1, ge=0)        # 池最小连接数（惰性开局，不预占）
+    DB_POOL_MAX: int = Field(8, ge=1)        # 池最大连接数（并发封顶：超过排队，超时按连接失败处理）
+    DB_POOL_TIMEOUT_SECONDS: float = Field(5, ge=0.1)  # 借用等待超时：池满等这么久，快速失败不无限排队
 
     # ---- Redis ----
     REDIS_URL: str = "redis://localhost:16379/0"

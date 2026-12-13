@@ -2,6 +2,7 @@
 langgraph
 langchain-postgres        # pgvector 集成
 psycopg[binary]           # PostgreSQL 驱动
+psycopg-pool             # 批次十四：PG 连接池（psycopg 官方池实现，独立包）
 sqlalchemy>=2.0           # Alembic 依赖（迁移引擎）
 alembic>=1.13             # schema 迁移（Phase 2 引入）
 pgvector>=0.3             # Vector(1024) SQLAlchemy 类型
