@@ -1,4 +1,6 @@
 """chat_store 单测：会话持久化、语义召回、分层装配与降级契约（真实 PG + 真实 embedding）。"""
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from storage import chat_store
@@ -88,3 +90,31 @@ def test_bind_idempotent_never_overwrites():
     chat_store.bind_session_owner(sid, "key:first")
     chat_store.bind_session_owner(sid, "key:attacker")
     assert chat_store.get_session_owner(sid) == "key:first"
+
+
+# ---------- 并发正确性（批次十四，ADR-010）----------
+
+def test_bind_session_owner_concurrent_first_wins():
+    """并发登记同一会话：全部返回成功但只有首个 owner 落库（ON CONFLICT 幂等的并发验证）"""
+    sid = chat_store.new_session_id()
+    owners = ["key:a", "key:b", "key:c", "key:d"]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(lambda o: chat_store.bind_session_owner(sid, o), owners))
+    assert all(results)
+    assert chat_store.get_session_owner(sid) in owners
+
+def test_save_exchange_concurrent_all_persisted():
+    """并发写同一会话：8 线程各存一轮（每轮 user+assistant 两行）→ 共 16 行，
+    内容完整无脏写无丢失，归属不被改写"""
+    sid = chat_store.new_session_id()
+    assert chat_store.bind_session_owner(sid, "key:t") is True
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(
+            lambda i: chat_store.save_exchange(sid, f"并发问{i}", f"并发答{i}", None),
+            range(8)))
+    assert all(results)
+    rows = chat_store.get_recent(sid, limit=20)
+    assert len(rows) == 16
+    assert {r["content"] for r in rows if r["role"] == "user"} == {f"并发问{i}" for i in range(8)}
+    assert {r["content"] for r in rows if r["role"] == "assistant"} == {f"并发答{i}" for i in range(8)}
+    assert chat_store.get_session_owner(sid) == "key:t"

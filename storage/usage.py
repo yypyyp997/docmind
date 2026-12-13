@@ -7,6 +7,7 @@
   记账是可观测层不是财务账本，不承诺持久）
 - 计数（前缀 stats:）：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记 /
   混合降级（批次六）/ 查询改写 / 弱检索（批次七）/ 精排降级（批次八，无 TTL，重启清零）
+  / 流式中止（批次十四：SSE 客户端中途断开的流式问答数）
 
 降级契约：Redis 不可用 → 写入静默跳过、读取返回零值——可观测层绝不影响业务。
 """
@@ -26,7 +27,8 @@ STATS_INJECTION_FLAGGED = "stats:injection_flagged"   # 批次四：检索内容
 STATS_HYBRID_DEGRADED = "stats:hybrid_degraded"       # 批次六：混合召回全文通道降级次数
 STATS_REWRITES = "stats:rewrites"                     # 批次七：查询改写次数（浓缩+补救，按次累加）
 STATS_WEAK_RETRIEVAL = "stats:weak_retrieval"         # 批次七：最终仍判弱检索的问答数（质量残差）
-STATS_RERANK_DEGRADED = "stats:rerank_degraded"       # 批次八：精排主引擎失败次数（含 auto 下本地兜底前的失败）
+STATS_RERANK_DEGRADED = "stats:rerank_degraded"       # 批次八：精排主引擎失败次数（含 auto 下本地兑底前的失败）
+STATS_STREAM_ABORTED = "stats:stream_aborted"         # 批次十四：SSE 客户端中途断开的流式问答数
 
 _STAT_NAMES = {
     "requests": STATS_REQUESTS,
@@ -39,6 +41,7 @@ _STAT_NAMES = {
     "rewrites": STATS_REWRITES,
     "weak_retrieval": STATS_WEAK_RETRIEVAL,
     "rerank_degraded": STATS_RERANK_DEGRADED,
+    "stream_aborted": STATS_STREAM_ABORTED,
 }
 
 _ZERO_SNAPSHOT = {"requests": 0, "input_tokens": 0, "output_tokens": 0}

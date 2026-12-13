@@ -205,7 +205,7 @@ def health_deep():
     """深度健康：PG 与 Redis 连通探针"""
     pg_ok, redis_ok = False, False
     try:
-        from storage.db import get_connection
+        from storage.db import get_connection, pool_stats
         with get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
@@ -221,6 +221,7 @@ def health_deep():
         "status": "ok" if pg_ok else "degraded",
         "postgres": pg_ok,
         "redis": redis_ok,
+        "pool": pool_stats(),          # 批次十四：池指标（池关 = null）
     }
 
 
@@ -333,7 +334,7 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
     from storage.embedder import embed_texts
     from storage.usage import (STATS_CACHE_HITS, STATS_DEGRADED,
                                STATS_EMPTY_RETRIEVAL, STATS_INJECTION_FLAGGED,
-                               record_usage)
+                               STATS_STREAM_ABORTED, record_usage)
 
     key_id = _caller_key_id(x_api_key)
     # ---- 会话归属（批次十二，ADR-009）：续会话先验归属（404 不泄露存在性），
@@ -412,38 +413,53 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
             request_id_var.set(request_id)
             final = None
             retrieved_contexts: list[dict] = []
-            for event in ask_stream(req.question, doc_name=req.doc_name,
-                                    top_k=req.top_k, query_vector=query_vector,
-                                    history=history, allowed_groups=allowed_groups,
-                                    session_id=session_id):
-                if event["type"] == "done":
-                    final = event
-                elif event["type"] == "error":
-                    incr_counter(STATS_DEGRADED)
-                    if event.get("injection_flagged"):
+            aborted = False
+            try:
+                for event in ask_stream(req.question, doc_name=req.doc_name,
+                                        top_k=req.top_k, query_vector=query_vector,
+                                        history=history, allowed_groups=allowed_groups,
+                                        session_id=session_id):
+                    if event["type"] == "done":
+                        final = event
+                    elif event["type"] == "error":
+                        incr_counter(STATS_DEGRADED)
+                        if event.get("injection_flagged"):
+                            incr_counter(STATS_INJECTION_FLAGGED)
+                    elif event["type"] == "retrieved":
+                        retrieved_contexts = event.get("contexts", [])
+                        if not retrieved_contexts:
+                            incr_counter(STATS_EMPTY_RETRIEVAL)
+                    yield _sse(event)
+            except GeneratorExit:
+                # 批次十四（ADR-010）：客户端中途断开——图随生成器关闭而中止（探针实证，
+                # LLM 调用不会烧完），本层补记账：日志 + 计数器，止损可观测。
+                aborted = True
+                raise
+            finally:
+                # 断开也执行：拿到完整答案才落会话与缓存（半截答案不进记忆），
+                # 在途 LLM 的 token 记不到 usage（dashscope 只在收尾块给 usage）——
+                # 断开的代价 = 已生成部分不可回收，用 stream_aborted 计数如实呈现。
+                if aborted:
+                    incr_counter(STATS_STREAM_ABORTED)
+                    logger.warning("客户端断开，流式中止", extra={
+                        "event": "stream_aborted", "session_fp": session_id[:8]})
+                if final and final["answer"]:
+                    save_exchange(session_id, req.question, final["answer"], query_vector)
+                    if final.get("injection_flagged"):
                         incr_counter(STATS_INJECTION_FLAGGED)
-                elif event["type"] == "retrieved":
-                    retrieved_contexts = event.get("contexts", [])
-                    if not retrieved_contexts:
-                        incr_counter(STATS_EMPTY_RETRIEVAL)
-                yield _sse(event)
-            if final and final["answer"]:
-                save_exchange(session_id, req.question, final["answer"], query_vector)
-                if final.get("injection_flagged"):
-                    incr_counter(STATS_INJECTION_FLAGGED)
-                # 缓存回填：只有"检索非空 + 生成成功"的完整回答才值得缓存
-                # （检空的直通话术不占 LLM 成本，缓存它没有收益）
-                if cache_key and retrieved_contexts:
-                    cache_set(cache_key, json.dumps({
-                        "answer": final["answer"],
-                        "sources": final.get("sources", []),
-                        "contexts": retrieved_contexts,
-                        "injection_flagged": final.get("injection_flagged", 0),
-                    }, ensure_ascii=False), ttl=settings.RESPONSE_CACHE_TTL_SECONDS)
-            if final and final.get("usage"):
-                record_usage(session_id=session_id, key_id=key_id,
-                             input_tokens=final["usage"]["input_tokens"],
-                             output_tokens=final["usage"]["output_tokens"])
+                    # 缓存回填：只有"检索非空 + 生成成功"的完整回答才值得缓存
+                    # （检空的直通话术不占 LLM 成本，缓存它没有收益）
+                    if cache_key and retrieved_contexts:
+                        cache_set(cache_key, json.dumps({
+                            "answer": final["answer"],
+                            "sources": final.get("sources", []),
+                            "contexts": retrieved_contexts,
+                            "injection_flagged": final.get("injection_flagged", 0),
+                        }, ensure_ascii=False), ttl=settings.RESPONSE_CACHE_TTL_SECONDS)
+                if final and final.get("usage"):
+                    record_usage(session_id=session_id, key_id=key_id,
+                                 input_tokens=final["usage"]["input_tokens"],
+                                 output_tokens=final["usage"]["output_tokens"])
 
         return StreamingResponse(
             _event_stream(),
