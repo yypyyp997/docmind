@@ -1,6 +1,20 @@
 services:
   postgres:
     image: pgvector/pgvector:pg16
+    # 批次十六（ADR-012）慢查询监控面：三行启动参数装配观测底座——
+    # shared_preload_libraries: pg_stat_statements 必须在 postmaster 启动时预加载
+    #   （事后 ALTER SYSTEM 不生效，改它必须重建容器一次；数据在卷不丢）；
+    # log_min_duration_statement: 超 500ms 的语句逐条记入容器日志（事件流现场，
+    #   与 pg_stat_statements 聚合账本互补：账本找治理对象，日志找现场证据）；
+    # track_io_timing: 补 I/O 耗时计量（缓存命中之外的读写时间），开销可忽略。
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - log_min_duration_statement=500
+      - -c
+      - track_io_timing=on
     environment:
       POSTGRES_USER: docmind
       POSTGRES_PASSWORD: docmind123

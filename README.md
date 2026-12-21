@@ -49,3 +49,7 @@ for b in blocks:
 - 备份：`python scripts/backup_db.py`（pg_dump 自定义格式 + manifest 清单 + 语料 docs/kb 同刻打包 + GFS 分代保留 日7/周4/月2；`--list` 查库存）
 - 恢复：`python scripts/restore_db.py backups/<文件>.dump`（先验清单 SHA-256，恢复到临时验证库，行数+内容指纹逐表对账，通过后自动清理）
 - 覆盖本尊库：`python scripts/restore_db.py backups/<文件>.dump --target docmind --yes`（双确认；覆盖前自动备份当前状态作安全网；需先停 API 容器）
+
+慢查询监控见 ADR-012（pg_stat_statements 账本 + 500ms 慢查询日志，双层互补）：
+- 报告：`python scripts/slow_queries.py`（总览 + 三榜：累计/平均/频次，行尾标注 慢/溢/IO；`--reset` 开新测量窗口）
+- 注意：统计数据在库内存，容器重启即清零——要留档在清零/重启前把报告落文件
