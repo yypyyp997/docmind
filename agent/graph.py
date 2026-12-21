@@ -72,14 +72,28 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
 
 批次十三（margin 相对信号快过，ADR-005 升级触发器 1 结案）：
 - 边缘带内 top1-top2 分差 ≥ GRADE_MARGIN_MIN → 免仲裁直接判好（fast_pass_margin）——
-  绝对分数不可校准（批次七 24:4 教训），但相对分差是“检索拿得准”的信号；62 条
+  绝对分数不可校准（批次七 24:4 教训），但相对分差是"检索拿得准"的信号；62 条
   金标准离线重跑校准阈值 0.10：快过 9 例三代存档逐例核对与现行为零结果差，
   gs-053（margin 0.078，b11 改写真有收益）留在仲裁路径。GRADE_MARGIN_ENABLED
   总开关（关 = 批次八行为）；GRADE_ARBITER_ENABLED=False 时 margin 惰性
   （批次七行为复现档不被污染）
+
+批次十八（段级耗时观测，ADR-014）：
+- 每个节点经 _timed_node 包装：墙钟毫秒写进 state["timings"] 累积——与 usage
+  记账同构（节点回传整体覆盖 → 先读 state 后合并）。执行过的节点键恒在，
+  未执行的键缺席 = 未执行（单轮不触发补救时 rewrite_ms 缺席）；
+  补救回环下 retrieve_ms 累加两轮
+- 检索子段（recall/rerank/vector/fulltext/embed）由 retrieval 层经
+  utils.timing 的 contextvar 通道自报，retrieve 节点捕获后并入 timings——
+  searcher 函数签名不变，评估 harness 与直连调用方零影响
+- api 层把 api 前置的向量化（embed_ms）并入响应 timings；JSON 响应体与
+  SSE done 事件都带 timings 字段。三层证据链对齐：
+  bench_load（端到端） ↔ timings（进程内段级） ↔ slow_queries（SQL 层）
 """
+import inspect
 import json
 import re
+import time
 from typing import TypedDict
 
 from langchain_core.language_models import BaseChatModel
@@ -99,6 +113,7 @@ from config.settings import settings
 from utils.logger import get_logger
 from utils.resilience import call_with_retry
 from utils.sanitize import sanitize_context
+from utils.timing import capture_segments, merge_timings
 
 logger = get_logger("agent.graph")
 
@@ -124,7 +139,33 @@ class QAState(TypedDict):
     sources: list[dict]              # 溯源结构（引用解析结果）
     llm_error: str                   # LLM 调用失败信息（空 = 成功）
     usage: dict | None               # 本轮全部 LLM 调用的 token 用量累计（生成+浓缩+改写+仲裁，批次七起合并记账）
+    timings: dict[str, float]        # 段级耗时（批次十八，ADR-014）：执行过的节点毫秒累积，
+                                     # 键名契约见 utils.timing（检索子段由 retrieve 节点并入）
     injection_flagged: int           # 本轮检索内容中被清洗机制标记的疑似指令片段数（批次四）
+
+def _timed_node(name: str, fn):
+    """节点计时包装器（批次十八）：墙钟毫秒写进 state["timings"] 累积。
+
+    config 透传：LangGraph 靠函数签名决定是否注入 RunnableConfig——包装器
+    显式声明 config 参数（不声明的话流式回调链断掉，token 到不了 SSE），
+    内层函数按自己的签名决定收不收。
+    内层可自带子段（out["timings"]，如 retrieve 的 recall/rerank 明细），
+    包装器 pop 出来一并合并进累计值（不 pop 会并两次）。
+    节点抛异常时不计时不造数据——失败路径的耗时没有观测意义，错误本身照常传播。
+    """
+    takes_config = "config" in inspect.signature(fn).parameters
+
+    def wrapper(state: QAState, config: RunnableConfig | None = None) -> dict:
+        t0 = time.perf_counter()
+        out = fn(state, config) if takes_config else fn(state)
+        sub = out.pop("timings", {})
+        out["timings"] = merge_timings(
+            merge_timings(state.get("timings"), sub),
+            {name: (time.perf_counter() - t0) * 1000},
+        )
+        return out
+
+    return wrapper
 
 def _retrieve(state: QAState) -> dict:
     """检索节点：两阶段检索（召回→精排），失败降级为纯向量。
@@ -135,26 +176,31 @@ def _retrieve(state: QAState) -> dict:
     改写后的新查询语义已变，必须重新向量化（传 None 让 searcher 现算）。
     第二轮（补救后）与第一轮结果合并：后轮优先（批次八，ADR-005）——
     rerank_score 跨查询不可比，不再按分数取优（gs-069 教训）。
+
+    段级耗时（批次十八）：searcher 内部的子段（recall/rerank/vector/fulltext/
+    embed）经 contextvar 通道自报，这里捕获后随节点回传——包装器再把它
+    并进 state 累计值；补救回环下本节点跑两轮，同名键自动累积。
     """
     from retrieval.searcher import search_with_rerank
 
     query = state.get("search_query") or state["question"]
     reused_vector = state.get("query_vector") if query == state["question"] else None
-    results = search_with_rerank(
-        query,
-        recall_k=settings.RECALL_K,
-        top_n=state["top_k"],
-        doc_name=state["doc_name"] or None,
-        query_vector=reused_vector,
-        allowed_groups=state.get("allowed_groups"),
-    )
+    with capture_segments() as sub_timings:
+        results = search_with_rerank(
+            query,
+            recall_k=settings.RECALL_K,
+            top_n=state["top_k"],
+            doc_name=state["doc_name"] or None,
+            query_vector=reused_vector,
+            allowed_groups=state.get("allowed_groups"),
+        )
     previous = state.get("contexts") or []
     if previous:
         from retrieval.hybrid import merge_contexts
         results = merge_contexts(previous, results, top_k=state["top_k"])
     logger.info("检索完成: %s 条", len(results),
                 extra={"hits": len(results), "query": query[:50]})
-    return {"contexts": results}
+    return {"contexts": results, "timings": sub_timings}
 
 def _format_context(contexts: list[dict]) -> str:
     """切片编号组装：[1] 标题路径 (文档 p页)\n内容\n\n[2] ...
@@ -650,14 +696,16 @@ def build_graph():
     批次七：ADR-003 预留的条件边触发器按计划启用——grade 弱检索且额度未用完
     时回环 retrieve（REWRITE_MAX_ROUNDS 有界），控制流仍在代码里，
     是受控 workflow 不是自由 agent 循环（升级自主工具序列另立 ADR）。
+    批次十八：六个节点统一经 _timed_node 包装——段级毫秒进 state["timings"]
+    （执行过的节点键恒在；观测不改控制流，包装器零行为变更）。
     """
     g = StateGraph(QAState)
-    g.add_node("prepare_query", _prepare_query)
-    g.add_node("retrieve", _retrieve)
-    g.add_node("grade", _grade)
-    g.add_node("rewrite", _rewrite)
-    g.add_node("generate", _generate)
-    g.add_node("build_answer", _build_answer)
+    g.add_node("prepare_query", _timed_node("condense_ms", _prepare_query))
+    g.add_node("retrieve", _timed_node("retrieve_ms", _retrieve))
+    g.add_node("grade", _timed_node("grade_ms", _grade))
+    g.add_node("rewrite", _timed_node("rewrite_ms", _rewrite))
+    g.add_node("generate", _timed_node("generate_ms", _generate))
+    g.add_node("build_answer", _timed_node("build_ms", _build_answer))
     g.add_edge(START, "prepare_query")
     g.add_edge("prepare_query", "retrieve")
     g.add_edge("retrieve", "grade")
@@ -676,6 +724,7 @@ def ask(question: str, doc_name: str = "", top_k: int | None = None,
 
     allowed_groups（批次十一 ACL）：可见分组前缀白名单，None = 不过滤（默认，
     评估 harness 与既有调用方的现行为）；api 层按调用方档位传入。
+    终态带 timings（批次十八）：执行过的节点段级毫秒累积，api 层并入响应。
     """
     graph = build_graph()
     result = graph.invoke({
@@ -696,6 +745,7 @@ def ask(question: str, doc_name: str = "", top_k: int | None = None,
         "sources": [],
         "llm_error": "",
         "usage": None,
+        "timings": {},
         "injection_flagged": 0,
     })
     return result
@@ -717,7 +767,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
                 message 事件被节点过滤掉，不进答案流）
       done      生成结束：全量 answer + sources + session_id + usage（批次二）
                 + injection_flagged（批次四）+ rewrites / weak_retrieval（批次七）
-                + grade_basis（批次八，判定依据可追溯）
+                + grade_basis（批次八，判定依据可追溯）+ timings（批次十八段级毫秒）
       error     失败（之后不再有事件；批次四起带 injection_flagged 供计数）
     会话持久化与用量记账由 api 层在 done 事件后完成（agent 层不碰存储）。
     """
@@ -745,6 +795,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
             "sources": [],
             "llm_error": "",
             "usage": None,
+            "timings": {},
             "injection_flagged": 0,
         },
         stream_mode=["messages", "updates"],
@@ -754,6 +805,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
     chunks: list[str] = []
     sources: list[dict] = []
     usage: dict | None = None
+    timings: dict[str, float] = {}
     flagged = 0
     weak = False
     grade_basis = ""
@@ -773,8 +825,12 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
                     yield {"type": "delta", "text": text}
             elif mode == "updates":
                 # 节点回传键均为契约字段（QAState），.get(键, 现值) 足够——
-                # 唯一例外是 generate 的 usage：None 表示本节点无更新，保留旧值
+                # 两个例外：generate 的 usage（None 表示本节点无更新，保留旧值）；
+                # timings（批次十八）：包装器回传的是 state 累计值——直接覆盖，
+                # 最后一个节点的累计即全图分段（再合并会把同一笔耗时加两遍）
                 for node_name, update in payload.items():
+                    if "timings" in update:
+                        timings = dict(update["timings"])
                     if node_name == "prepare_query":
                         rewrites = update.get("rewrites", 0)
                         new_query = update.get("search_query") or question
@@ -819,4 +875,5 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
                 extra={"cited": [s["ref"] for s in sources]})
     yield {"type": "done", "answer": answer, "sources": sources,
            "session_id": session_id, "usage": usage, "injection_flagged": flagged,
-           "rewrites": rewrites, "weak_retrieval": weak, "grade_basis": grade_basis}
+           "rewrites": rewrites, "weak_retrieval": weak, "grade_basis": grade_basis,
+           "timings": timings}
