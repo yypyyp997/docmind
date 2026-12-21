@@ -42,7 +42,10 @@ for b in blocks:
 完整链路（检索问答）Phase 3 后补充。
 
 ## 评估
-见 [evaluation/](evaluation/) —— 评估驱动迭代，每期基线对照（Phase 3 后补充）。
+见 [evaluation/](evaluation/) —— 评估驱动迭代，每期基线对照。三层尺子：
+- 检索层：golden_eval（recall@k / MRR / 小节双口径，黄金集 62 条固定口径）
+- 忠实度：faithfulness（自研整体判定，日常用）+ ragas_eval（RAGAS 逐断言版对照，外部效度基准；ADR-013：方向一致率 95.2%，拒答场景自研更合理）
+- 端到端：agentic_eval（真实链路 ask() + 检索命中 + 忠实度两腿健康率）
 
 ## 运维
 数据备份与恢复见 ADR-011（备份即演练：每份备份落盘即自动恢复到临时库逐表对账，清单记 SHA-256 与演练状态）：

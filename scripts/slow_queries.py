@@ -11,7 +11,7 @@
 - 平均耗时榜：单次谁最慢——慢查询治理对象（ADR-010 触发线 2 的数据源）；
 - 调用频次榜：谁最热——缓存与限流决策的依据。
 
-行尾标注含义：慢=平均 ≥100ms（本系统 DB 相位基线 ~50-60ms，超一倍即值得看）；
+行尾标注含义：慢=平均 ≥100ms（本系统 DB 相位基线 ~15ms，超数倍即值得看）；
 溢=用到临时文件（work_mem 不够，排序/散列落盘）；IO=缓存命中率 <99%。
 
 用法（仓库根，venv python）：
@@ -19,10 +19,14 @@
     python scripts/slow_queries.py --top 10        # 每榜 Top 10
     python scripts/slow_queries.py --min-ms 50     # 只看平均耗时 ≥50ms 的语句
     python scripts/slow_queries.py --reset         # 清零统计（开始新测量窗口，如基准前）
+    python scripts/slow_queries.py --out           # 报告落盘 logs/slow_queries_<时间戳>.txt
+                                                   # （批次十七：留档要趁窗口活着——
+                                                   #  pg_stat_statements 重启即清零）
 """
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -30,6 +34,41 @@ REPO = Path(__file__).resolve().parent.parent
 QUERY_EXCLUDE = "pg_stat_statements"   # 排除本脚本自身的观测开销
 SLOW_MEAN_MS = 100.0                   # 平均耗时"慢"标注线
 CACHE_FLOOR_PCT = 99.0                 # 缓存命中率标注线
+
+
+class _Tee:
+    """stdout 分流：屏幕照常打印，同步逐段落文件（UTF-8）——报告不再只活在屏幕上。"""
+
+    def __init__(self, path):
+        self._file = open(path, "w", encoding="utf-8")
+
+    def write(self, s):
+        try:
+            sys.__stdout__.write(s)
+        except Exception:
+            pass
+        self._file.write(s)
+        return len(s)
+
+    def flush(self):
+        try:
+            sys.__stdout__.flush()
+        except Exception:
+            pass
+        self._file.flush()
+
+
+def _resolve_out(out, prefix):
+    """--out 解析：None=不落盘；'auto'=logs/ 自动命名（该目录已 gitignore）；其余=显式路径。"""
+    if not out:
+        return None
+    if out == "auto":
+        d = REPO / "logs"
+        d.mkdir(exist_ok=True)
+        return str(d / f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}.txt")
+    p = Path(out)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return str(p)
 
 
 def _connect():
@@ -105,7 +144,14 @@ def main():
                     help="只显示平均耗时 ≥ 此值的语句（毫秒）")
     ap.add_argument("--reset", action="store_true",
                     help="清零统计（开始新测量窗口；基准/对照前用）")
+    ap.add_argument("--out", nargs="?", const="auto", default=None,
+                    help="报告落盘：不带值=自动 logs/slow_queries_<时间戳>.txt；带值=指定路径")
     args = ap.parse_args()
+
+    out_path = _resolve_out(args.out, "slow_queries")
+    if out_path:
+        sys.stdout = _Tee(out_path)
+        print(f"（输出同步落盘: {out_path}）")
 
     try:
         with _connect() as conn:
