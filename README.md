@@ -26,7 +26,7 @@
 - [x] Phase 5 Redis（缓存 / 限流 / 计数器 + 静默降级保护）
 - [ ] Phase 6 多模态扩展（图片描述 / ASR 音频）
 - [x] Phase 7 MCP 工具进程化（三工具 + 客户端全协议验证）
-- [ ] Phase 8 RAGAS 对照评估
+- [x] Phase 8 RAGAS 对照评估（批次十七，ADR-013：方向一致率 95.2%）
 
 ## 设计决策（ADR）
 见 [docs/adr/](docs/adr/) —— 每个关键选型一份决策记录（背景 / 决策 / 代价）。
@@ -56,3 +56,7 @@ for b in blocks:
 慢查询监控见 ADR-012（pg_stat_statements 账本 + 500ms 慢查询日志，双层互补）：
 - 报告：`python scripts/slow_queries.py`（总览 + 三榜：累计/平均/频次，行尾标注 慢/溢/IO；`--reset` 开新测量窗口）
 - 注意：统计数据在库内存，容器重启即清零——要留档在清零/重启前把报告落文件
+
+段级耗时观测见 ADR-014（进程内分段，补齐 端到端 bench_load ↔ SQL 层 slow_queries 的中间层）：
+- /api/ask 与 /api/search 响应体（SSE 在 done 事件）带 `timings` 字段：检索/精排/生成/向量化各段毫秒，缺键 = 该段未执行；每次问答落一条 ask_segments 日志
+- 压测汇总：`python scripts/bench_load.py --mode ask --levels 1,2 --n 6 --gap-seconds 62` 每档并发输出段级 p50/p95

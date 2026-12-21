@@ -13,8 +13,13 @@ merge_contexts（批次八重设计，ADR-005）：补救回路两轮结果的�
 "跨轮精排分取优"被评估推翻（rerank_score 是查询条件量，跨查询比大小无效，
 gs-069 二轮 rank3 金块被一轮高分噪声挤出）；改为后轮优先：补救轮拥有槽位、
 原轮回填空位，不再做任何跨轮分数比较。
+
+段级耗时自报（批次十八，ADR-014）：全文通道记 fulltext_ms（向量化与向量 SQL
+在 searcher.search 内部自报，召回整体墙钟 recall_ms 由调用方 searcher 记）。
 """
 from __future__ import annotations
+
+from utils.timing import segment
 
 RRF_K = 60  # RRF 平滑常数：业界默认；k 越大，单通道内排名差异对融合分影响越平缓
 
@@ -99,8 +104,9 @@ def hybrid_recall(
             for r in vec_results:
                 r["fuse_sources"] = "v"
             return vec_results, False      # 查询对全文通道天然无需求，不算降级
-        ft_results = fulltext_search(tokens, k=fulltext_k, doc_name=doc_name,
-                                     allowed_groups=allowed_groups)
+        with segment("fulltext_ms"):
+            ft_results = fulltext_search(tokens, k=fulltext_k, doc_name=doc_name,
+                                          allowed_groups=allowed_groups)
     except Exception:
         for r in vec_results:
             r["fuse_sources"] = "v"

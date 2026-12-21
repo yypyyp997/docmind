@@ -40,6 +40,14 @@
 - 校验在 api_ask 分叉之前——阻塞/流式/缓存重放三条路径单点覆盖；被拒请求
   在 embedding 调用之前返回（不花冤枉钱）
 - SESSION_OWNERSHIP_ENABLED 总开关（关 = 现行为）；存储失败按拒绝处理
+
+批次十八（段级耗时观测，ADR-014）：
+- /api/ask 与 /api/search 响应体带 timings 字段（SSE 在 done 事件）：进程内
+  段级毫秒，键名契约见 utils.timing——api 前置的向量化（embed_ms）由本层
+  capture 后并入图内段级；缓存命中只花了向量化，timings 如实只有 embed_ms
+- 每次问答落一条 ask_segments 日志（JSON 与流式 finally 各一处）——
+  "从请求到 SQL"三层证据链的中间层：bench_load（端到端）↔ timings（本层）
+  ↔ slow_queries（SQL 层）
 """
 import hashlib
 import json
@@ -53,6 +61,7 @@ from pydantic import BaseModel, Field
 
 from config.settings import groups_for_clearance, settings
 from utils.logger import get_logger, request_id_var
+from utils.timing import capture_segments, merge_timings, segment
 
 logger = get_logger("api")
 
@@ -251,21 +260,26 @@ def _sse(event: dict) -> str:
 @app.post("/api/search", dependencies=[Depends(make_rate_limiter("search")), Depends(verify_api_key)])
 def api_search(req: SearchRequest, x_api_key: str = Header(default="")):
     """语义检索（rerank 可选开关）。批次十一 ACL：结果按调用方档位过滤
-    （SQL 层分组前缀白名单，两条召回通道同源收窄）。"""
+    （SQL 层分组前缀白名单，两条召回通道同源收窄）。
+    timings（批次十八）：embed/vector/recall/rerank 段级毫秒——检索端点是
+    纯基建（无 LLM），它的分段就是"检索与精排各占多少"的直接答案。
+    """
     from retrieval.searcher import search, search_with_rerank
 
     allowed_groups = groups_for_clearance(_caller_clearance(x_api_key))
-    if req.use_rerank:
-        results = search_with_rerank(req.query, recall_k=settings.RECALL_K,
-                                     top_n=req.top_k, doc_name=req.doc_name or None,
-                                     allowed_groups=allowed_groups)
-    else:
-        results = search(req.query, top_k=req.top_k, doc_name=req.doc_name or None,
-                         allowed_groups=allowed_groups)
+    with capture_segments() as timings:
+        if req.use_rerank:
+            results = search_with_rerank(req.query, recall_k=settings.RECALL_K,
+                                         top_n=req.top_k, doc_name=req.doc_name or None,
+                                         allowed_groups=allowed_groups)
+        else:
+            results = search(req.query, top_k=req.top_k, doc_name=req.doc_name or None,
+                             allowed_groups=allowed_groups)
 
     return {
         "query": req.query,
         "results": results,
+        "timings": dict(timings),   # 段级毫秒（批次十八）；键缺席 = 该段未执行
         "latency_ms": 0,        # 由中间件统一记录（响应头 X-Process-Time-ms）
     }
 
@@ -319,13 +333,16 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
 
     两种响应形态（同一端点，stream 参数切换）：
     - stream=false（默认）：完整 JSON——answer + sources + session_id + usage
-      + injection_flagged（批次四）
+      + injection_flagged（批次四）+ timings（批次十八段级毫秒）
     - stream=true：SSE 真流式——session → retrieved → delta×N → done；失败 → error
-      （done 事件带 usage、injection_flagged 字段）
+      （done 事件带 usage、injection_flagged、timings 字段）
     多轮对话：带 session_id 按分层记忆装配历史；不带则新建会话并回传 session_id。
     用量记账（批次二）：LLM 调用成功后 token 用量落 Redis 三维度；
     降级/检空计数进 stats（Redis 不可用全部静默跳过）。
-    响应缓存（批次四）：命中跳过检索与 LLM；usage 为 None（无调用不造数据）。
+    响应缓存（批次四）：命中跳过检索与 LLM；usage 为 None（无调用不造数据）；
+    timings 如实只剩 embed_ms（缓存探测前唯一真实执行的开销）。
+    段级耗时（批次十八）：图内各节点毫秒由 state["timings"] 回传，本层把
+    api 前置的向量化并入——一次请求"检索/精排/生成各占多少"直接可读。
     """
     from agent.graph import ask, ask_stream
     from storage.cache import cache_get, cache_set, get_kb_version, incr_counter
@@ -347,7 +364,10 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
     session_id = req.session_id or new_session_id()
     if settings.SESSION_OWNERSHIP_ENABLED:
         bind_session_owner(session_id, key_id)    # 新会话登记；续会话幂等不覆盖
-    query_vector = embed_texts([req.question.strip()])[0]
+    # api 前置向量化也是真实开销（批次十八）：capture 后并入响应 timings——
+    # 不并入的话 sum(段级) 比端到端总耗时少一截，证据链对不上账
+    with capture_segments() as pre_timings, segment("embed_ms"):
+        query_vector = embed_texts([req.question.strip()])[0]
     history = assemble_history(session_id, query_vector) if req.session_id else []
     clearance = _caller_clearance(x_api_key)          # 批次十一 ACL：调用方档位
     allowed_groups = groups_for_clearance(clearance)  # None = 不过滤（ACL 关或 restricted 满档）
@@ -391,7 +411,8 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
                             "sources": cached.get("sources", []),
                             "session_id": session_id,
                             "usage": None,
-                            "injection_flagged": cached.get("injection_flagged", 0)})
+                            "injection_flagged": cached.get("injection_flagged", 0),
+                            "timings": dict(pre_timings)})   # 只花了向量化，如实记录
             return StreamingResponse(
                 _replay_stream(),
                 media_type="text/event-stream",
@@ -406,6 +427,7 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
             "session_id": session_id,
             "usage": None,           # 缓存命中没有 LLM 调用——不造数据
             "injection_flagged": cached.get("injection_flagged", 0),
+            "timings": dict(pre_timings),   # 缓存命中只花了向量化（批次十八）
         }
 
     if req.stream:
@@ -420,6 +442,11 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
                                         history=history, allowed_groups=allowed_groups,
                                         session_id=session_id):
                     if event["type"] == "done":
+                        # 批次十八：api 前置向量化并入图内段级（图侧 timings 已是
+                        # 全图累计值——包装器逐节点累积回传）；注意必须替换 event
+                        # 本身再 yield——只写 final 的话客户端收到的 done 不带 timings
+                        event = {**event, "timings": merge_timings(
+                            pre_timings, event.get("timings") or {})}
                         final = event
                     elif event["type"] == "error":
                         incr_counter(STATS_DEGRADED)
@@ -460,6 +487,9 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
                     record_usage(session_id=session_id, key_id=key_id,
                                  input_tokens=final["usage"]["input_tokens"],
                                  output_tokens=final["usage"]["output_tokens"])
+                if final:
+                    logger.info("ask 段级耗时", extra={
+                        "event": "ask_segments", "timings": final.get("timings", {})})
 
         return StreamingResponse(
             _event_stream(),
@@ -470,6 +500,8 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
     result = ask(req.question, doc_name=req.doc_name, top_k=req.top_k,
                  query_vector=query_vector, history=history,
                  allowed_groups=allowed_groups)
+    timings = merge_timings(pre_timings, result.get("timings") or {})
+    logger.info("ask 段级耗时", extra={"event": "ask_segments", "timings": timings})
     flagged = result.get("injection_flagged", 0)
     if flagged:
         incr_counter(STATS_INJECTION_FLAGGED)
@@ -485,6 +517,7 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
             "results": result["contexts"],
             "session_id": session_id,
             "injection_flagged": flagged,
+            "timings": timings,   # 检索/精排段级照常透出（批次十八：降级也留证据）
         }
     if not result["contexts"]:
         incr_counter(STATS_EMPTY_RETRIEVAL)
@@ -513,6 +546,7 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
         "rewrites": result.get("rewrites", 0),
         "weak_retrieval": bool(result.get("weak_retrieval")),
         "grade_basis": result.get("grade_basis", ""),
+        "timings": timings,   # 段级毫秒（批次十八，ADR-014）：api 前置 embed + 图内各节点
     }
 
 

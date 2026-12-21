@@ -2,7 +2,7 @@
 
 用法（仓库根，venv python）：
     python scripts/bench_load.py --key <API_KEY> --mode search --levels 1,4,8,16 --n 24 --pg-sampling --gap-seconds 62
-    python scripts/bench_load.py --key <API_KEY> --mode ask --levels 1,2 --n 6 --gap-seconds 62
+    python scripts/bench_load.py --mode ask --key <API_KEY> --levels 1,2 --n 6 --gap-seconds 62
     --out 不带值 = 结果自动落盘 logs/bench_<mode>_<时间戳>.txt（批次十七：留档不再靠截图）
     --out 路径   = 落盘到指定路径
 
@@ -16,7 +16,9 @@ ask 的 --n 必须贴限流线（标准口径 --n 6，批次十七教训：漏�
   每问带唯一后缀避免命中响应缓存（缓存命中的延迟没有基准意义）；
 - --pg-sampling 后台每 0.5s 采样 pg_stat_activity 连接数——验证池真的封顶。
 
-输出：每档并发的 p50 / p95 / max 延迟与错误率；PG 连接数基线与峰值。
+输出：每档并发的 p50 / p95 / max 延迟与错误率；段级耗时 p50/p95 汇总
+（批次十八：读响应体 timings 字段，端到端数字落到"检索/精排/生成各占多少"；
+旧版服务无该字段时自动跳过，向后兼容）；PG 连接数基线与峰值。
 """
 import argparse
 import itertools
@@ -73,7 +75,7 @@ def _pctl(values, p):
     return xs[k]
 
 
-def _worker(url, headers, path, make_payload, count, latencies, errors, lock):
+def _worker(url, headers, path, make_payload, count, latencies, errors, segments, lock):
     for _ in range(count):
         t0 = time.perf_counter()
         try:
@@ -84,7 +86,16 @@ def _worker(url, headers, path, make_payload, count, latencies, errors, lock):
                     with lock:
                         errors.append(f"HTTP {resp.status_code}")
                 else:
-                    resp.json()
+                    body = resp.json()
+                    # 段级耗时采集（批次十八）：响应体 timings 缺席（旧版服务）
+                    # 时静默跳过——汇总行不打印，向后兼容
+                    for seg_name, ms in (body.get("timings") or {}).items():
+                        try:
+                            v = float(ms)
+                        except (TypeError, ValueError):
+                            continue
+                        with lock:
+                            segments.setdefault(seg_name, []).append(v)
         except Exception as e:
             with lock:
                 errors.append(type(e).__name__)
@@ -175,10 +186,12 @@ def main():
     levels = [int(x) for x in args.levels.split(",")]
     for level in levels:
         latencies, errors, lock = [], [], threading.Lock()
+        segments: dict[str, list[float]] = {}
         per = max(1, args.n // level)
         threads = [threading.Thread(
             target=_worker,
-            args=(args.url, headers, path, make_payload, per, latencies, errors, lock),
+            args=(args.url, headers, path, make_payload, per,
+                  latencies, errors, segments, lock),
         ) for _ in range(level)]
         for t in threads:
             t.start()
@@ -188,6 +201,14 @@ def main():
         print(f"{level:>4} {len(latencies):>4} {_pctl(latencies, 50):>8.0f} "
               f"{_pctl(latencies, 95):>8.0f} {max(latencies, default=0):>8.0f} "
               f"{err_n:>4}/{len(latencies)}")
+        # 段级汇总（批次十八）：按 p50 降序取前 6 段，p50/p95 两列——
+        # 端到端延迟的主要归属直接可读（检索/精排/生成/向量化）
+        if segments:
+            ranked = sorted(
+                ((k, _pctl(v, 50), _pctl(v, 95)) for k, v in segments.items()),
+                key=lambda r: r[1], reverse=True)[:6]
+            detail = "  ".join(f"{k} {p50:.0f}/{p95:.0f}" for k, p50, p95 in ranked)
+            print(f"      段级 p50/p95: {detail}")
         if args.gap_seconds and level != levels[-1]:
             print(f"    （等 {args.gap_seconds}s 让限流窗口重置）")
             time.sleep(args.gap_seconds)
