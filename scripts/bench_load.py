@@ -3,9 +3,12 @@
 用法（仓库根，venv python）：
     python scripts/bench_load.py --key <API_KEY> --mode search --levels 1,4,8,16 --n 24 --pg-sampling --gap-seconds 62
     python scripts/bench_load.py --key <API_KEY> --mode ask --levels 1,2 --n 6 --gap-seconds 62
+    --out 不带值 = 结果自动落盘 logs/bench_<mode>_<时间戳>.txt（批次十七：留档不再靠截图）
+    --out 路径   = 落盘到指定路径
 
 限流注意：/api/search 认证档 30 次/分钟、/api/ask 认证档 10 次/分钟（60s 窗口）——
-跨档位请用 --gap-seconds 62 留出窗口重置，否则后半程请求全是 429，延迟数字失真。
+跨档位请用 --gap-seconds 62 留出窗口重置，否则后半程请求全是 429，延迟数字失真；
+ask 的 --n 必须贴限流线（标准口径 --n 6，批次十七教训：漏带默认 24 → 14/24 被 429）。
 
 口径：
 - search = POST /api/search（不走 LLM）——量的是基建：PG + Redis + 连接池；
@@ -18,10 +21,48 @@
 import argparse
 import itertools
 import os
+import sys
 import threading
 import time
+from pathlib import Path
 
 import httpx
+
+
+class _Tee:
+    """stdout 分流：屏幕照常打印，同步逐段落文件（UTF-8）——结果不再只活在屏幕上。"""
+
+    def __init__(self, path):
+        self._file = open(path, "w", encoding="utf-8")
+
+    def write(self, s):
+        try:
+            sys.__stdout__.write(s)
+        except Exception:
+            pass
+        self._file.write(s)
+        return len(s)
+
+    def flush(self):
+        try:
+            sys.__stdout__.flush()
+        except Exception:
+            pass
+        self._file.flush()
+
+
+def _resolve_out(out, prefix):
+    """--out 解析：None=不落盘；'auto'=logs/ 自动命名（该目录已 gitignore）；其余=显式路径。"""
+    if not out:
+        return None
+    root = Path(__file__).resolve().parent.parent
+    if out == "auto":
+        d = root / "logs"
+        d.mkdir(exist_ok=True)
+        return str(d / f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}.txt")
+    p = Path(out)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return str(p)
 
 
 def _pctl(values, p):
@@ -95,7 +136,14 @@ def main():
     ap.add_argument("--pg-dsn", default="", help="PG 连接串（默认取 DATABASE_URL）")
     ap.add_argument("--gap-seconds", type=int, default=0,
                     help="并发档位之间的间隔秒数（给限流 60s 窗口留重置时间，建议 62）")
+    ap.add_argument("--out", nargs="?", const="auto", default=None,
+                    help="结果落盘：不带值=自动 logs/bench_<mode>_<时间戳>.txt；带值=指定路径")
     args = ap.parse_args()
+
+    out_path = _resolve_out(args.out, f"bench_{args.mode}")
+    if out_path:
+        sys.stdout = _Tee(out_path)
+        print(f"（输出同步落盘: {out_path}）")
 
     try:
         from dotenv import load_dotenv
