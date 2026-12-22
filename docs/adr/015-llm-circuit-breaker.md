@@ -84,8 +84,23 @@ d. 只靠超时——批次一已有（单请求止损）；超时只限单请�
    构造参数传不进（测试助手改为 monkeypatch settings）；searcher 模块级
    绑定导致 patch 目标必须是 `retrieval.searcher.embed_texts`；stats 精确
    断言随三新计数同步（契约变更的合法断言更新）。
-4. 真实故障注入对账（断供应商后打请求看快败）留待部署环境手动演练：
-   `Invoke-RestMethod http://localhost:8001/health/deep` 读 llm_breaker 字段。
+4. 真实故障注入演练（2026-12-22，超时注入，三态全闭环，容器内 jsonl（结构化日志）逐事件对账）：
+   .env（环境变量文件）临时注入 LLM_TIMEOUT_SECONDS=1 / LLM_BREAKER_FAILURE_THRESHOLD=2 /
+   LLM_BREAKER_COOLDOWN_SECONDS=30（演练后还原，参数复位经容器内 printenv（环境变量打印）确认）；
+   故障问题用强制长输出——短问题全链路调用能压进 1 秒红线（首次演练未触发的教训：
+   实测生成 964.5ms 距红线仅 35ms）：
+   - 15:11 首发长问题：生成 1s 超时 ×2 + 重试退避 → circuit_opened，响应 degraded
+     带检索结果（总 5573ms，generate 段 2613ms = 两次超时 + 退避）；
+   - 15:13:37 冷却结束放探测：探测的短调用成功 → circuit_recovered 恢复闭合；4 秒后
+     同一请求的长生成再超时 → circuit_opened 重开（同一 request_id（请求标识）逐事件吻合——
+     探测路径的短调用过、长生成没过，状态机语义如实呈现）；
+   - 15:13:45 开闸期请求：1023ms 秒级 degraded（generate 段 0.8ms），circuit_rejected ×2
+     （仲裁与生成两次 allow（过闸调用）各计 1）；
+   - 15:19 恢复链路实证：半开 → 探测成功 → 恢复闭合（circuit_recovered），此后无重开。
+   运维注意：跑 pytest（Python 测试框架）套件会清空 /api/stats 计数——单机部署下测试与
+   生产共用同一 Redis（内存键值数据库）实例，test_observability 对 stats:* 前缀做清空。
+   演练/观察后先把 /api/stats 快照落文件再跑套件（本次演练计数即被提交前的套件运行抹掉，
+   对账以 circuit_* 日志事件为准）。
 
 ## 升级触发器
 
