@@ -8,6 +8,7 @@
 - 计数（前缀 stats:）：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记 /
   混合降级（批次六）/ 查询改写 / 弱检索（批次七）/ 精排降级（批次八，无 TTL，重启清零）
   / 流式中止（批次十四：SSE 客户端中途断开的流式问答数）
+  / LLM 熔断开启与快败、向量化降级（批次十九：供应商故障的显式行为计数）
 
 降级契约：Redis 不可用 → 写入静默跳过、读取返回零值——可观测层绝不影响业务。
 """
@@ -16,8 +17,8 @@ import redis
 from config.settings import settings
 from storage.cache import _get_client, incr_by
 
-# stats 计数键（写入方 = api 层 + retrieval 层自报（hybrid/rerank 降级），读取方 = get_stats；
-# 常量唯一来源在此）
+# stats 计数键（写入方 = api 层 + retrieval 层自报（hybrid/rerank 降级）+ 熔断器自报
+# （批次十九，事实产生层先例），读取方 = get_stats；常量唯一来源在此）
 STATS_REQUESTS = "stats:requests"
 STATS_DEGRADED = "stats:degraded"
 STATS_EMPTY_RETRIEVAL = "stats:empty_retrieval"
@@ -29,6 +30,9 @@ STATS_REWRITES = "stats:rewrites"                     # 批次七：查询改写
 STATS_WEAK_RETRIEVAL = "stats:weak_retrieval"         # 批次七：最终仍判弱检索的问答数（质量残差）
 STATS_RERANK_DEGRADED = "stats:rerank_degraded"       # 批次八：精排主引擎失败次数（含 auto 下本地兑底前的失败）
 STATS_STREAM_ABORTED = "stats:stream_aborted"         # 批次十四：SSE 客户端中途断开的流式问答数
+STATS_LLM_BREAKER_OPEN = "stats:llm_breaker_open"         # 批次十九：熔断开启次数（含半开探测失败重开）
+STATS_LLM_BREAKER_REJECTED = "stats:llm_breaker_rejected" # 批次十九：熔断开启期间被快败的 LLM 调用数
+STATS_EMBED_DEGRADED = "stats:embed_degraded"             # 批次十九：向量化失败显式 503 的请求数
 
 _STAT_NAMES = {
     "requests": STATS_REQUESTS,
@@ -42,6 +46,9 @@ _STAT_NAMES = {
     "weak_retrieval": STATS_WEAK_RETRIEVAL,
     "rerank_degraded": STATS_RERANK_DEGRADED,
     "stream_aborted": STATS_STREAM_ABORTED,
+    "llm_breaker_open": STATS_LLM_BREAKER_OPEN,
+    "llm_breaker_rejected": STATS_LLM_BREAKER_REJECTED,
+    "embed_degraded": STATS_EMBED_DEGRADED,
 }
 
 _ZERO_SNAPSHOT = {"requests": 0, "input_tokens": 0, "output_tokens": 0}
@@ -84,7 +91,7 @@ def get_usage(*, session_id: str | None = None, key_id: str = "anon") -> dict:
 
 
 def get_stats() -> dict:
-    """运行计数快照：与 api/retrieval 层的计数写入键一一对应。"""
+    """运行计数快照：与 api/retrieval/熔断层的计数写入键一一对应。"""
     return {name: _stat(key) for name, key in _STAT_NAMES.items()}
 
 

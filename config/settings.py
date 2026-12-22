@@ -106,6 +106,15 @@ class Settings(BaseSettings):
     LLM_TIMEOUT_SECONDS: int = Field(60, ge=1)         # LLM 单次调用超时（秒；流式 = chunk 间空闲超时）
     EMBED_TIMEOUT_SECONDS: int = Field(15, ge=1)       # 向量化单批次超时（秒）
 
+    # ---- LLM 供应商熔断（批次十九：ADR-015）----
+    # 批次十八实测：LLM 段占 ask 端到端 67-75%——供应商故障期每个请求独立重试
+    # 最长烧 2×60s，熔断把"供应商不可用"变成全进程共享状态：连续瞬时失败达
+    # 阈值即快败（显式降级秒级返回），冷却结束放一次探测。嵌入/精排不进闸
+    # （嵌入快败显式 503、精排有本地兜底），扩展触发线见 ADR-015。
+    LLM_BREAKER_ENABLED: bool = True                    # 熔断总开关（kill switch：关 = 批次十八前行为，失败只走重试+降级）
+    LLM_BREAKER_FAILURE_THRESHOLD: int = Field(5, ge=1) # 连续瞬时失败阈值（按尝试计：打满重试的失败调用计 2）
+    LLM_BREAKER_COOLDOWN_SECONDS: int = Field(60, ge=1) # 开启后冷却秒数（结束放探测：成功闭合，失败重开并重新计时）
+
     # ---- 可观测性（批次二：用量记账 TTL）----
     USAGE_SESSION_TTL_SECONDS: int = Field(604800, ge=1)    # 会话维度计数 TTL（7 天，写入刷新）
     USAGE_KEY_TTL_SECONDS: int = Field(2592000, ge=1)       # 密钥维度计数 TTL（30 天，写入刷新）
