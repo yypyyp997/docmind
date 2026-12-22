@@ -60,3 +60,9 @@ for b in blocks:
 段级耗时观测见 ADR-014（进程内分段，补齐 端到端 bench_load ↔ SQL 层 slow_queries 的中间层）：
 - /api/ask 与 /api/search 响应体（SSE 在 done 事件）带 `timings` 字段：检索/精排/生成/向量化各段毫秒，缺键 = 该段未执行；每次问答落一条 ask_segments 日志
 - 压测汇总：`python scripts/bench_load.py --mode ask --levels 1,2 --n 6 --gap-seconds 62` 每档并发输出段级 p50/p95
+
+LLM（大语言模型）供应商熔断见 ADR-015（连续瞬时失败快败 + 冷却半开探测，故障期秒级降级，不再分钟级白等）：
+- 生成熔断：JSON（文本数据交换格式）形态 → status=degraded 带检索结果（秒级）；SSE（服务器推送事件）形态 → error 事件（秒级）
+- 向量化失败：显式 503 状态码 + embed_degraded 计数（不再 500 裸栈）
+- 观测：`/health/deep` 的 `llm_breaker` 字段（三态 / 连续失败数 / 冷却剩余秒）；`/api/stats` 增 llm_breaker_open / llm_breaker_rejected / embed_degraded 三计数
+- 参数（.env 可调，动态生效）：LLM_BREAKER_ENABLED（kill switch）/ LLM_BREAKER_FAILURE_THRESHOLD（默认 5）/ LLM_BREAKER_COOLDOWN_SECONDS（默认 60）

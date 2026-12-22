@@ -89,6 +89,21 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
 - api 层把 api 前置的向量化（embed_ms）并入响应 timings；JSON 响应体与
   SSE done 事件都带 timings 字段。三层证据链对齐：
   bench_load（端到端） ↔ timings（进程内段级） ↔ slow_queries（SQL 层）
+
+批次十九（LLM 供应商熔断，ADR-015）：
+- _QwenChatModel 是聊天类调用的唯一收口（生成/浓缩/改写/仲裁四类、JSON 与
+  流式两形态全走这里）——熔断闸挂在这里一处覆盖全部：
+  ① allow() 前置：熔断开启期 CircuitOpenError 秒级拒绝（不烧供应商不排队），
+     节点既有降级契约把它转 llm_error → api 层 status=degraded 带检索结果；
+     流式形态 → error 事件
+  ② 瞬时失败按尝试计数：on_retry 钩子覆盖非末次尝试，打满重试的最后一次
+     在 except 补计（is_transient_failure 判 True 才计）——确定性失败
+     （认证/参数）不计数，那是我们的 bug 不是供应商健康问题
+  ③ 成功清零/闭合：任一成功在 CLOSED 下清零连续计数，HALF_OPEN 下闭合熔断
+- 快败语义（显式降级，秒级返回）：供应商故障期用户拿到"检索结果 + 熔断提示"
+  而不是几分钟的白等——批次十八实测 LLM 段占 67-75%，这是故障期最大的体验
+  与容量保护
+- 嵌入不进闸：storage.embedder 单次调用天然快败（2×15s 上限），api 层显式 503
 """
 import inspect
 import json
@@ -110,8 +125,9 @@ from agent.prompts.rewrite_prompt import (
     REWRITE_SYSTEM_PROMPT, REWRITE_USER_PROMPT,
 )
 from config.settings import settings
+from utils.circuit_breaker import get_chat_breaker
 from utils.logger import get_logger
-from utils.resilience import call_with_retry
+from utils.resilience import call_with_retry, is_transient_failure
 from utils.sanitize import sanitize_context
 from utils.timing import capture_segments, merge_timings
 
@@ -137,7 +153,7 @@ class QAState(TypedDict):
     context_text: str                # 编号后的检索内容文本（已清洗）
     answer: str                      # LLM 生成的答案原文
     sources: list[dict]              # 溯源结构（引用解析结果）
-    llm_error: str                   # LLM 调用失败信息（空 = 成功）
+    llm_error: str                   # LLM 调用失败信息（空 = 成功；熔断快败时为熔断提示，批次十九）
     usage: dict | None               # 本轮全部 LLM 调用的 token 用量累计（生成+浓缩+改写+仲裁，批次七起合并记账）
     timings: dict[str, float]        # 段级耗时（批次十八，ADR-014）：执行过的节点毫秒累积，
                                      # 键名契约见 utils.timing（检索子段由 retrieve 节点并入）
@@ -285,6 +301,10 @@ class _QwenChatModel(BaseChatModel):
     SSE 形态下 BaseChatModel.invoke 会经 _should_stream 路由到 _stream，
     天然绕开重试——JSON 形态才走 _generate，两种形态的重试语义就此分流。
 
+    熔断（批次十九）：两种形态都过闸——allow() 前置（开启期 CircuitOpenError
+    秒级拒绝）、瞬时失败按尝试计数、成功清零/闭合。计数口径与快败语义见
+    utils.circuit_breaker 模块契约；确定性失败不计数（供应商健康问题才计）。
+
     用量（批次二）：两种形态都把 dashscope usage 归一化后挂到消息的
     usage_metadata 上（非流式挂 AIMessage，流式挂末帧 AIMessageChunk）。
 
@@ -338,9 +358,17 @@ class _QwenChatModel(BaseChatModel):
         return str(content or "")
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
-        """阻塞生成：调用 + 状态码校验一起作为重试单元（瞬时故障有限重试）。"""
+        """阻塞生成：调用 + 状态码校验一起作为重试单元（瞬时故障有限重试）。
+
+        熔断接线（批次十九）：allow() 在重试循环之外——开启期的拒绝不进
+        重试、不计失败（熔断器自己抛的信号不是供应商反馈）；重试期间每次
+        瞬时失败经 on_retry 计数，打满后的最后一次在 except 补计
+        （on_retry 只覆盖非末次尝试——两种路径合起来恰好每次失败计 1）。
+        """
         import dashscope
         prompt = self._convert(messages)
+        breaker = get_chat_breaker()
+        breaker.allow()
 
         def _call() -> tuple[str, dict | None]:
             resp = dashscope.MultiModalConversation.call(**self._payload(prompt, stream=False))
@@ -348,38 +376,57 @@ class _QwenChatModel(BaseChatModel):
                 raise RuntimeError(f"API {resp.code}: {resp.message}")
             return self._resp_text(resp).strip(), _usage_metadata(resp.usage)
 
-        text, usage_md = call_with_retry(
-            _call,
-            on_retry=lambda attempt, exc: logger.warning(
-                "LLM 瞬时失败，第 %s 次重试: %s", attempt, exc),
-        )
+        def _on_retry(attempt: int, exc: Exception) -> None:
+            logger.warning("LLM 瞬时失败，第 %s 次重试: %s", attempt, exc)
+            breaker.record_failure(exc)
+
+        try:
+            text, usage_md = call_with_retry(_call, on_retry=_on_retry)
+        except Exception as e:
+            if is_transient_failure(e):
+                breaker.record_failure(e)
+            raise
+        breaker.record_success()
         return ChatResult(generations=[ChatGeneration(
             message=AIMessage(content=text, usage_metadata=usage_md))])
 
     def _stream(self, messages, stop=None, run_manager=None, **kwargs):
         """流式生成：逐段产出，不重试（断流重发 = 客户端收到重复 token）。
 
+        熔断接线（批次十九）：allow() 前置——开启期 ask_stream 收到 error
+        事件（秒级），不烧供应商；整流完整消费才算成功（中途断流按瞬时
+        失败计数）。客户端主动断开（GeneratorExit）不算——那是调用方行为
+        不是供应商健康问题（GeneratorExit 是 BaseException，except 不接）。
+
         usage 记账（批次七端点迁移后修订）：多模态流式每帧都带累计 usage，
         而 LangChain 聚合 chunk 时 usage_metadata 逐帧相加（实测）——只在收尾帧
         （finish_reason 非 null）挂账，聚合结果即真实总用量。
         """
         import dashscope
+        breaker = get_chat_breaker()
+        breaker.allow()
         prompt = self._convert(messages)
         responses = dashscope.MultiModalConversation.call(**self._payload(prompt, stream=True))
-        for resp in responses:
-            if resp.status_code != 200:
-                raise RuntimeError(f"API {resp.code}: {resp.message}")
-            delta = self._resp_text(resp)
-            # 多模态流式每帧都带累计 usage（旧 Generation 仅末帧带）——LangChain
-            # 聚合 chunk 时 usage_metadata 逐帧相加（实测），中间帧挂账会把账本
-            # 加成天价。只在收尾帧（finish_reason 非 null）挂账，对齐批次二
-            # 「usage 挂末帧」的记账契约。
-            finish = getattr(resp.output.choices[0], "finish_reason", None)
-            usage_md = (_usage_metadata(resp.usage)
-                        if finish not in (None, "", "null") else None)
-            if delta or usage_md:
-                yield ChatGenerationChunk(message=AIMessageChunk(
-                    content=delta, usage_metadata=usage_md))
+        try:
+            for resp in responses:
+                if resp.status_code != 200:
+                    raise RuntimeError(f"API {resp.code}: {resp.message}")
+                delta = self._resp_text(resp)
+                # 多模态流式每帧都带累计 usage（旧 Generation 仅末帧带）——LangChain
+                # 聚合 chunk 时 usage_metadata 逐帧相加（实测），中间帧挂账会把账本
+                # 加成天价。只在收尾帧（finish_reason 非 null）挂账，对齐批次二
+                # 「usage 挂末帧」的记账契约。
+                finish = getattr(resp.output.choices[0], "finish_reason", None)
+                usage_md = (_usage_metadata(resp.usage)
+                            if finish not in (None, "", "null") else None)
+                if delta or usage_md:
+                    yield ChatGenerationChunk(message=AIMessageChunk(
+                        content=delta, usage_metadata=usage_md))
+            breaker.record_success()
+        except Exception as e:
+            if is_transient_failure(e):
+                breaker.record_failure(e)
+            raise
 
 def _make_llm(model_name: str | None = None,
               temperature: float | None = None) -> _QwenChatModel:
@@ -611,6 +658,10 @@ def _generate(state: QAState, config: RunnableConfig) -> dict:
     包上〔疑似指令片段：…〕标记（提示词规则 9 与之配对），片段数进图状态。
     清洗只作用于提示词文本；state["contexts"] 保持原始内容，sources 溯源
     展示的是文档原貌（显示层不是注入面）。
+
+    熔断快败（批次十九）：熔断开启期 _QwenChatModel 抛 CircuitOpenError →
+    落进既有 except 契约转 llm_error → api 层返回 degraded（带检索结果，
+    秒级）。浓缩/改写/仲裁的调用方同样按各自既有降级分支快败，主链路不阻断。
     """
     flagged = 0
     cleaned_contexts = []
@@ -725,6 +776,7 @@ def ask(question: str, doc_name: str = "", top_k: int | None = None,
     allowed_groups（批次十一 ACL）：可见分组前缀白名单，None = 不过滤（默认，
     评估 harness 与既有调用方的现行为）；api 层按调用方档位传入。
     终态带 timings（批次十八）：执行过的节点段级毫秒累积，api 层并入响应。
+    llm_error 非空 = 降级（含熔断快败，批次十九：消息带"熔断"语义可辨识）。
     """
     graph = build_graph()
     result = graph.invoke({
@@ -768,7 +820,8 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
       done      生成结束：全量 answer + sources + session_id + usage（批次二）
                 + injection_flagged（批次四）+ rewrites / weak_retrieval（批次七）
                 + grade_basis（批次八，判定依据可追溯）+ timings（批次十八段级毫秒）
-      error     失败（之后不再有事件；批次四起带 injection_flagged 供计数）
+      error     失败（之后不再有事件；批次四起带 injection_flagged 供计数；
+                熔断开启期为秒级快败，detail 带"熔断"语义——批次十九）
     会话持久化与用量记账由 api 层在 done 事件后完成（agent 层不碰存储）。
     """
     top_k = top_k or settings.SEARCH_TOP_K

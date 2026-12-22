@@ -48,6 +48,17 @@
 - 每次问答落一条 ask_segments 日志（JSON 与流式 finally 各一处）——
   "从请求到 SQL"三层证据链的中间层：bench_load（端到端）↔ timings（本层）
   ↔ slow_queries（SQL 层）
+
+批次十九（LLM 供应商熔断，ADR-015）：
+- 供应商故障的显式行为在本层收口为三种（全部秒级，不再有分钟级白等或 500 裸栈）：
+  ① 生成熔断快败：图层熔断开启 → llm_error 带"熔断"语义 → status=degraded
+     响应（检索结果保留）——降级路径是批四既有契约，本层零新增分支
+  ② 流式熔断快败：error 事件秒级（detail 带"熔断"语义）
+  ③ 向量化失败显式 503：EmbeddingError 在 api_ask/api_search 捕获——
+     嵌入不进熔断闸（单次调用天然快败），503 + embed_degraded 计数 + 日志
+- /api/health/deep 增 llm_breaker 字段（三态 + 连续失败数 + 冷却剩余秒）——
+  运维与负载均衡可直接读供应商健康；/api/stats 增 llm_breaker_open /
+  llm_breaker_rejected / embed_degraded 三个计数
 """
 import hashlib
 import json
@@ -211,7 +222,11 @@ def health():
 
 @app.get("/health/deep", dependencies=[Depends(verify_api_key)])
 def health_deep():
-    """深度健康：PG 与 Redis 连通探针"""
+    """深度健康：PG、Redis 连通探针 + 连接池指标 + LLM 熔断状态（批次十九）。
+
+    llm_breaker 字段：三态（closed/open/half_open）+ 连续失败数 + 冷却剩余秒——
+    供应商健康一读即知；运维可据此摘流量，负载均衡可据此调整权重。
+    读状态失败不影响其余探针（观测字段绝不拖垮健康端点）。"""
     pg_ok, redis_ok = False, False
     try:
         from storage.db import get_connection, pool_stats
@@ -226,11 +241,18 @@ def health_deep():
         redis_ok = _get_client() is not None
     except Exception as e:
         logger.warning("Redis 探针失败: %s", e)
+    try:
+        from utils.circuit_breaker import get_chat_breaker
+        llm_breaker = get_chat_breaker().snapshot()
+    except Exception as e:
+        logger.warning("熔断状态读取失败: %s", e)
+        llm_breaker = None
     return {
         "status": "ok" if pg_ok else "degraded",
         "postgres": pg_ok,
         "redis": redis_ok,
         "pool": pool_stats(),          # 批次十四：池指标（池关 = null）
+        "llm_breaker": llm_breaker,    # 批次十九：熔断三态快照
     }
 
 
@@ -263,18 +285,30 @@ def api_search(req: SearchRequest, x_api_key: str = Header(default="")):
     （SQL 层分组前缀白名单，两条召回通道同源收窄）。
     timings（批次十八）：embed/vector/recall/rerank 段级毫秒——检索端点是
     纯基建（无 LLM），它的分段就是"检索与精排各占多少"的直接答案。
+    批次十九：向量化失败显式 503（嵌入不进熔断闸——单次调用天然快败，
+    供应商故障期不再 500 裸栈）。
     """
     from retrieval.searcher import search, search_with_rerank
+    from storage.embedder import EmbeddingError
 
     allowed_groups = groups_for_clearance(_caller_clearance(x_api_key))
-    with capture_segments() as timings:
-        if req.use_rerank:
-            results = search_with_rerank(req.query, recall_k=settings.RECALL_K,
-                                         top_n=req.top_k, doc_name=req.doc_name or None,
-                                         allowed_groups=allowed_groups)
-        else:
-            results = search(req.query, top_k=req.top_k, doc_name=req.doc_name or None,
-                             allowed_groups=allowed_groups)
+    try:
+        with capture_segments() as timings:
+            if req.use_rerank:
+                results = search_with_rerank(req.query, recall_k=settings.RECALL_K,
+                                             top_n=req.top_k, doc_name=req.doc_name or None,
+                                             allowed_groups=allowed_groups)
+            else:
+                results = search(req.query, top_k=req.top_k, doc_name=req.doc_name or None,
+                                 allowed_groups=allowed_groups)
+    except EmbeddingError as e:
+        from storage.cache import incr_counter
+        from storage.usage import STATS_EMBED_DEGRADED
+        incr_counter(STATS_EMBED_DEGRADED)
+        logger.warning("向量化失败（供应商故障），显式拒绝", extra={
+            "event": "embed_degraded", "detail": str(e)[:200]})
+        raise HTTPException(status_code=503,
+                            detail=f"向量化服务暂不可用，请稍后重试（{str(e)[:120]}）")
 
     return {
         "query": req.query,
@@ -343,15 +377,19 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
     timings 如实只剩 embed_ms（缓存探测前唯一真实执行的开销）。
     段级耗时（批次十八）：图内各节点毫秒由 state["timings"] 回传，本层把
     api 前置的向量化并入——一次请求"检索/精排/生成各占多少"直接可读。
+    供应商故障的显式行为（批次十九，ADR-015）：生成熔断快败 → status=degraded
+    响应带检索结果（秒级）；流式 → error 事件（秒级）；向量化失败 → 503
+    （嵌入不进熔断闸：单次调用天然快败，不再 500 裸栈）。
     """
     from agent.graph import ask, ask_stream
     from storage.cache import cache_get, cache_set, get_kb_version, incr_counter
     from storage.chat_store import (assemble_history, bind_session_owner,
                                     get_session_owner, new_session_id, save_exchange)
-    from storage.embedder import embed_texts
+    from storage.embedder import EmbeddingError, embed_texts
     from storage.usage import (STATS_CACHE_HITS, STATS_DEGRADED,
-                               STATS_EMPTY_RETRIEVAL, STATS_INJECTION_FLAGGED,
-                               STATS_STREAM_ABORTED, record_usage)
+                               STATS_EMPTY_RETRIEVAL, STATS_EMBED_DEGRADED,
+                               STATS_INJECTION_FLAGGED, STATS_STREAM_ABORTED,
+                               record_usage)
 
     key_id = _caller_key_id(x_api_key)
     # ---- 会话归属（批次十二，ADR-009）：续会话先验归属（404 不泄露存在性），
@@ -365,9 +403,17 @@ def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
     if settings.SESSION_OWNERSHIP_ENABLED:
         bind_session_owner(session_id, key_id)    # 新会话登记；续会话幂等不覆盖
     # api 前置向量化也是真实开销（批次十八）：capture 后并入响应 timings——
-    # 不并入的话 sum(段级) 比端到端总耗时少一截，证据链对不上账
-    with capture_segments() as pre_timings, segment("embed_ms"):
-        query_vector = embed_texts([req.question.strip()])[0]
+    # 不并入的话 sum(段级) 比端到端总耗时少一截，证据链对不上账。
+    # 批次十九：向量化失败显式 503（供应商向量化端点故障期不再 500 裸栈）。
+    try:
+        with capture_segments() as pre_timings, segment("embed_ms"):
+            query_vector = embed_texts([req.question.strip()])[0]
+    except EmbeddingError as e:
+        incr_counter(STATS_EMBED_DEGRADED)
+        logger.warning("向量化失败（供应商故障），显式拒绝", extra={
+            "event": "embed_degraded", "detail": str(e)[:200]})
+        raise HTTPException(status_code=503,
+                            detail=f"向量化服务暂不可用，请稍后重试（{str(e)[:120]}）")
     history = assemble_history(session_id, query_vector) if req.session_id else []
     clearance = _caller_clearance(x_api_key)          # 批次十一 ACL：调用方档位
     allowed_groups = groups_for_clearance(clearance)  # None = 不过滤（ACL 关或 restricted 满档）
@@ -564,7 +610,8 @@ def api_usage(session_id: str = "", x_api_key: str = Header(default="")):
 @app.get("/api/stats", dependencies=[Depends(verify_api_key)])
 def api_stats():
     """运行状态：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记 / 混合降级
-    / 改写 / 弱检索（批次七）/ 精排降级（批次八）计数。
+    / 改写 / 弱检索（批次七）/ 精排降级（批次八）/ 流式中止（批次十四）
+    / LLM 熔断开启与快败、向量化降级（批次十九）计数。
     requests 含本次查询自身；计数器无 TTL，Redis 重启清零。
     """
     from storage.usage import get_stats

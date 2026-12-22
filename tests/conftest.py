@@ -13,6 +13,10 @@ docmind_test 库也已创建并迁移）。
 响应缓存（批次四）：默认关闭——缓存条目跨测试存活会让"相同问题的重复
 请求"变成缓存命中，mock 的 LLM 断言（prompt 捕获、调用次数）随之失真；
 缓存行为本身由 test_response_cache.py 显式打开逐项测试。
+
+熔断器（批次十九）：进程级单例跨用例存活——失败注入类测试的瞬时失败会
+累积计数，不复位会污染后续用例（前一个用例攒了 4 次失败，下一个用例
+第一次失败就把熔断打开，快败断言全乱）。autouse 复位到闭合态。
 """
 import os
 
@@ -34,3 +38,6 @@ def _isolate_runtime_behaviors(monkeypatch):
     monkeypatch.setattr(settings, "RATE_LIMIT_ASK_ANON", 100000)
     monkeypatch.setattr(settings, "RATE_LIMIT_SEARCH", 100000)
     monkeypatch.setattr(settings, "RESPONSE_CACHE_ENABLED", False)
+    # 熔断器复位（批次十九，ADR-015）：单例状态不跨用例携带
+    from utils.circuit_breaker import get_chat_breaker
+    get_chat_breaker().reset()
