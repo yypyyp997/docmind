@@ -66,3 +66,8 @@ LLM（大语言模型）供应商熔断见 ADR-015（连续瞬时失败快败 + 
 - 向量化失败：显式 503 状态码 + embed_degraded 计数（不再 500 裸栈）
 - 观测：`/health/deep` 的 `llm_breaker` 字段（三态 / 连续失败数 / 冷却剩余秒）；`/api/stats` 增 llm_breaker_open / llm_breaker_rejected / embed_degraded 三计数
 - 参数（.env 可调，动态生效）：LLM_BREAKER_ENABLED（kill switch）/ LLM_BREAKER_FAILURE_THRESHOLD（默认 5）/ LLM_BREAKER_COOLDOWN_SECONDS（默认 60）
+
+容量基线见 ADR-016（v3 压测实测 + 服务端逐档对账，数字为准不靠推断）：
+- 安全运营区：≤16 并发零退化（search p95≤1.1s / ask p95≤4.2s）；17-64 软退化零错误；本地结构顶 = 单进程同步端点 + AnyIO 线程池 40，外部顶 = 供应商嵌入配额（search L64 实证 4×503 被熔断体系吸收）
+- 负载基准：`python scripts/bench_load.py --mode ask --levels 1,4,8,16 --n 32 --probe --gap-seconds 62 --out auto`（高档位先放大限流，测完还原；`--probe` 顺带记录池排队与熔断快照；高档位数字必须带服务端对账读——工具自身曾是瓶颈的教训见 ADR-016）
+- 升级触发器：吞吐贴平台 / embed_degraded 常态化 / 池排队常态 / p95 超预算 → 各自动作见 ADR-016（配置不预先调）
