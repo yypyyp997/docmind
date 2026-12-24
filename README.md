@@ -71,3 +71,10 @@ LLM（大语言模型）供应商熔断见 ADR-015（连续瞬时失败快败 + 
 - 安全运营区：≤16 并发零退化（search p95≤1.1s / ask p95≤4.2s）；17-64 软退化零错误；本地结构顶 = 单进程同步端点 + AnyIO 线程池 40，外部顶 = 供应商嵌入配额（search L64 实证 4×503 被熔断体系吸收）
 - 负载基准：`python scripts/bench_load.py --mode ask --levels 1,4,8,16 --n 32 --probe --gap-seconds 62 --out auto`（高档位先放大限流，测完还原；`--probe` 顺带记录池排队与熔断快照；高档位数字必须带服务端对账读——工具自身曾是瓶颈的教训见 ADR-016）
 - 升级触发器：吞吐贴平台 / embed_degraded 常态化 / 池排队常态 / p95 超预算 → 各自动作见 ADR-016（配置不预先调）
+
+网络边界与 TLS（传输层安全）入口见 ADR-017 卡1（批次二十一）：
+- 四端口（PG/Redis/API/Caddy）只绑 127.0.0.1；Redis（内存键值数据库）密码来自 .env 的 REDIS_PASSWORD（未设置拒启动）；宿主机直连串一律写 127.0.0.1——写 localhost 会先试 IPv6（第六版互联网协议）被静默丢包（实测 8s vs 0.03s，ADR-017 教训 2）
+- TLS 入口 `https://localhost:8443`（Caddy tls internal 自签；真域名部署=改 docker/Caddyfile 一行）；8001 为本机调试面，公网部署删除
+- Redis 持久化（卡2）：appendonly 每秒刷盘（最多丢 1 秒写入）+ 具名卷 redis_data
+- 备份自动化（卡3）：任务计划每日 03:30 跑 `scripts/backup_daily.ps1`（日志 `logs/backup_daily.log`、最近结果 `logs/backup_last_status.txt`、失败弹系统通知）；手动立即备份也跑它
+- 镜像版本化（卡4）：运行版本由 .env 的 API_IMAGE_TAG（git 短哈希）决定——部署 `powershell -File scripts\deploy.ps1`；回滚 `powershell -File scripts\rollback.ps1`（无参数回上一版，`-Target <哈希>` 指定；秒级不重新构建）；CI 增 image 构建门禁作业（只构建不推送）

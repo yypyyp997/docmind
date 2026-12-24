@@ -5,3 +5,7 @@
 .env
 __pycache__
 *.pyc
+# 批次二十一（卡4）：日志与备份进构建上下文只有坏处——backups 以 ~33MB/天
+# 的速度增长，每次 build 白搬一遍还越搬越慢
+logs
+backups

@@ -37,7 +37,10 @@ services:
 
   api:
     build: .
-    image: docmind-api:0.1
+    # 批次二十一（卡4 镜像版本化）：运行哪个版本由 .env 的 API_IMAGE_TAG
+    # （git 短哈希）决定——deploy.ps1 部署 / rollback.ps1 回滚都是"改这一行
+    # + up"。默认 dev = 本地随手构建的开发版；告别永远不变的 0.1。
+    image: docmind-api:${API_IMAGE_TAG:-dev}
     container_name: docmind-api
     ports:
       # 批次二十一：本机调试面（bench/巡检/手动验证直连）。公网部署时删掉
