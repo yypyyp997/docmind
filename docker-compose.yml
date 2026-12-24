@@ -20,7 +20,11 @@ services:
       POSTGRES_PASSWORD: docmind123
       POSTGRES_DB: docmind
     ports:
-      - "15432:5432"
+      # 批次二十一（网络边界）：端口只绑回环地址——宿主机之外的任何机器都
+      # 够不着。容器间互通走 compose 内部网络（api 用服务名 postgres:5432），
+      # 不受影响；宿主机侧工具（备份脚本/pytest/bench）走 127.0.0.1 也不受影响。
+      # 生产环境若 PG 不需要从宿主机直连，可整段删掉 ports。
+      - "127.0.0.1:15432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/initdb:/docker-entrypoint-initdb.d:ro
@@ -36,12 +40,18 @@ services:
     image: docmind-api:0.1
     container_name: docmind-api
     ports:
-      - "8001:8000"
+      # 批次二十一：本机调试面（bench/巡检/手动验证直连）。公网部署时删掉
+      # 这个映射，只留 caddy 的对外端口——TLS 之后才是 API 的唯一入口。
+      - "127.0.0.1:8001:8000"
     env_file:
       - .env
     environment:
       DATABASE_URL: postgresql://docmind:docmind123@postgres:5432/docmind
-      REDIS_URL: redis://redis:6379/0
+      # 批次二十一：Redis 密码进 URL（:密码@ 形态）。compose 从 .env 读
+      # REDIS_PASSWORD 做插值；宿主机侧（pytest/脚本）走 .env 里的 REDIS_URL，
+      # 两处同一密码——改密码时两行一起改。:? 语法 = 未设置直接报错拒启动
+      # （fail fast，不让 API 带空密码连上去进入永久降级）。
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD 未在 .env 设置}@redis:6379/0"
     depends_on:
       postgres:
         condition: service_healthy
@@ -57,14 +67,54 @@ services:
 
   redis:
     image: redis:7-alpine
+    # 批次二十一（网络边界）：requirepass 强制鉴权——Redis 默认无密码，
+    # 摸到端口就能 FLUSHALL 清库。密码来自 .env 的 REDIS_PASSWORD。
+    # 批次二十一（卡2 持久化）：appendonly 追加持久化 + 具名卷——
+    # 此前持久化靠"运气"：镜像自带 VOLUME /data 生成的匿名卷 + RDB 定期
+    # 快照，重建时恰好沿用旧匿名卷才没丢；down -v / 换机器 / 卷清理任一
+    # 发生即清零。AOF 每秒 fsync（刷盘）一次、重启重放恢复，最多丢 1 秒
+    # 写入；具名卷让这笔资产显式随项目走。切换当次账本从零（旧匿名卷退役，
+    # 预期现象非故障）。用量数据若未来要做 SQL 层分析再落 PG（触发器驱动，
+    # 现在不做）。
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD 未在 .env 设置}", "--appendonly", "yes"]
+    environment:
+      # 传给容器内进程：healthcheck 取它做鉴权 ping（command 里的密码由
+      # compose 插值定格，environment 这份供 shell 展开，两处同源）
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD 未在 .env 设置}
     ports:
-      - "16379:6379"     # 宿主机 16379 避开常见冲突（和 PG 用 15432 同理）
+      - "127.0.0.1:16379:6379"     # 宿主机 16379 避开常见冲突（和 PG 用 15432 同理）
+    volumes:
+      - redis_data:/data           # 卡2：持久化从匿名卷运气升级为具名卷资产
     healthcheck:
-      test: [ "CMD", "redis-cli", "ping" ]
+      # $$ = compose 转义，容器 shell 里展开环境变量再鉴权
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
     restart: unless-stopped
 
+  # 批次二十一（网络边界）：TLS（传输层安全）反向代理——对外唯一入口。
+  # tls internal = 自签证书（本机/演示形态，浏览器与 curl -k 会提示不受信）；
+  # 真域名部署：把 docker/Caddyfile 第一行 :8443 换成域名并删掉 tls internal，
+  # Caddy 自动向 Let's Encrypt 签发续期——入口唯一改动点。
+  # 边缘不做限流：应用层已有限流（按密钥分档），双口径只会互相打架。
+  caddy:
+    image: caddy:2-alpine
+    container_name: docmind-caddy
+    ports:
+      # 生产=443；本机演示用 8443 避免与常见占用冲突
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   pgdata:
+  redis_data:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,25 @@
+# docmind TLS（传输层安全）反向代理入口（批次二十一，网络边界）
+#
+# 本机/演示形态：tls internal = 自签证书，浏览器与 curl 需跳过校验（curl -k）。
+# 访问地址必须用主机名形式 https://localhost:8443——站点地址带主机名 Caddy
+# 才会签发证书；纯端口地址（:8443）无证书可签、握手必失败（实测教训）。
+# 真域名部署（生产）：把下面第一行 localhost:8443 换成你的域名（如 api.example.com），
+# 删掉 tls internal 那行——Caddy 自动向 Let's Encrypt 签发并续期证书，
+# 这是入口的唯一改动点。
+#
+# 边缘不做限流：应用层已有限流（按密钥分档，.env 可调），
+# 双口径只会互相打架；边缘只做 TLS 终结 + 基础安全头。
+
+localhost:8443 {
+	tls internal
+
+	header {
+		# 基础安全头：对浏览器直连场景防 MIME 嗅探与页面嵌框
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+	}
+
+	# 全部流量反代到 api 服务（compose 内部网络，8000 = api 容器内端口）
+	reverse_proxy api:8000
+}
