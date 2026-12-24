@@ -1,7 +1,9 @@
 """storage 层单测：原子入库/覆盖/级联删除/异常翻译（跑在专用测试库，不碰开发数据）。
 
-环境要求：PostgreSQL 运行中，且已手动创建测试库：
-    docker exec docmind-postgres-1 psql -U docmind -c "CREATE DATABASE docmind_test"
+测试库全自动创建（批次二十二清理）：fixture 先连 postgres 系统库建 docmind_test，
+已存在则复用——不再要求"手动建库"的前置步骤。
+连接串用 127.0.0.1 而非 localhost（批次二十一卡 1 教训：回环收窄后 ::1 不再监听，
+localhost 先试 IPv6 被静默丢包，实测 8.02s vs 0.03s）。
 测试结束自动清空测试库数据（TRUNCATE），不影响开发库。
 """
 import os
@@ -9,8 +11,8 @@ import os
 import psycopg
 import pytest
 
-# 测试库连接串（独立于开发库）
-TEST_URL = "postgresql://docmind:docmind123@localhost:15432/docmind_test"
+# 测试库连接串（独立于开发库；显式 127.0.0.1，见模块 docstring）
+TEST_URL = "postgresql://docmind:docmind123@127.0.0.1:15432/docmind_test"
 
 # 在 import storage 之前设置环境变量（storage 从环境读连接串）
 os.environ["DATABASE_URL"] = TEST_URL
@@ -26,9 +28,11 @@ from chunking.splitter import Chunk
 
 @pytest.fixture(scope="module", autouse=True)
 def _setup_test_db():
-    with psycopg.connect(TEST_URL, autocommit=True) as conn:
+    # 先连 postgres 系统库建测试库（不能连着还不存在的库去建它）
+    sys_url = TEST_URL.rsplit("/", 1)[0] + "/postgres"
+    with psycopg.connect(sys_url, autocommit=True) as conn:
         try:
-            conn.execute("CREATE DATABASE docmind_test")
+            conn.execute("CREATE DATABASE docmind_test OWNER docmind")
         except psycopg.errors.DuplicateDatabase:
             pass                          # 已存在就复用
     init_tables()

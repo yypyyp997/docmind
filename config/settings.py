@@ -8,6 +8,8 @@
   模块取真实值必须 .get_secret_value()（str() 会拿到掩码）
 - 双库支持：DATABASE_URL（开发）+ TEST_DATABASE_URL（测试），ENV 切换
 - 全项目配置唯一来源：任何模块禁止私自 os.getenv / load_dotenv
+- 回环连接串默认 127.0.0.1 而非 localhost（批次二十一卡 1 教训：回环收窄后
+  ::1 不再监听，libpq 按 localhost 先试 IPv6 被静默丢包，实测 8.02s vs 0.03s）
 """
 from pathlib import Path
 
@@ -29,8 +31,8 @@ class Settings(BaseSettings):
     REWRITE_MODEL: str = "qwen3.7-flash"    # 浓缩/改写/仲裁轻模型（成本分层：轻任务用便宜快模型）
 
     # ---- 数据库（占位符默认值：.env 加载后必被覆盖）----
-    DATABASE_URL: str = "postgresql://docmind:***@localhost:15432/docmind"
-    TEST_DATABASE_URL: str = "postgresql://docmind:***@localhost:15432/docmind_test"
+    DATABASE_URL: str = "postgresql://docmind:***@127.0.0.1:15432/docmind"
+    TEST_DATABASE_URL: str = "postgresql://docmind:***@127.0.0.1:15432/docmind_test"
     ENV: str = "dev"                         # "dev" = 开发库 / "test" = 测试库
     DB_POOL_ENABLED: bool = True             # PG 连接池总开关（批次十四，兑现 db.py 欠条；关 = 每次独立直连，原行为）
     DB_POOL_MIN: int = Field(1, ge=0)        # 池最小连接数（惰性开局，不预占）
@@ -38,7 +40,7 @@ class Settings(BaseSettings):
     DB_POOL_TIMEOUT_SECONDS: float = Field(5, ge=0.1)  # 借用等待超时：池满等这么久，快速失败不无限排队
 
     # ---- Redis ----
-    REDIS_URL: str = "redis://localhost:16379/0"
+    REDIS_URL: str = "redis://127.0.0.1:16379/0"
 
     # ---- API 服务 ----
     API_KEY: SecretStr = SecretStr("")       # 空 = 开发模式（API 跳过认证）

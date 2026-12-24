@@ -1,10 +1,13 @@
 """从备份恢复并自动对账（批次十五 v2，ADR-011）——没经过恢复演练的备份等于没备份。
 
-v2 三处升级（企业恢复思想）：
+v2 升级清单（企业恢复思想）：
 1. **先验清单再恢复**：有 manifest 时先比对 SHA-256（文件被改动/损坏在恢复前暴露），
    无清单（旧格式备份）降级为 pg_restore -l 快检并如实提示。
 2. **恢复动作本身先保护现场**（protect-then-mutate）：--target 为源库本尊时，
    自动先备份当前状态再恢复——没有安全网不拆房；--yes 仍是显式授权。
+   灾难场景例外（批次二十二，演练实战发现的缺口）：源库已不存在（如已被 DROP）
+   时现场无可保护、安全网备份必然失败——此时拒绝恢复只会把灾难锁死。判据：
+   容器内 psql 查 pg_database 查无此库即跳过现场保护，直接重建。
 3. **对账从"数行数"升级为"内容指纹"**：每表按首列（主键序）流式逐行 md5 聚合，
    行数 + 指纹双对账——行数相同内容不同的脏恢复无处遁形。
 
@@ -136,14 +139,22 @@ def main():
         sys.exit(1)
     print(f"完整性快检: {len(entries)} 条目录项，OK")
 
-    # 2) 覆盖本尊：先自动备份当前状态（protect-then-mutate），没有安全网不拆房
+    # 2) 覆盖本尊：先自动备份当前状态（protect-then-mutate），没有安全网不拆房。
+    #    灾难场景例外（批次二十二）：源库已不存在时现场无可保护，安全网备份必然
+    #    失败——此时拒绝恢复只会把灾难锁死。查 pg_database 判存活性。
     if args.target == dbname:
-        print("覆盖本尊：先自动备份当前状态作安全网 ...")
-        b = subprocess.run([sys.executable, str(SCRIPTS / "backup_db.py"), "--no-verify"])
-        if b.returncode != 0:
-            print("覆盖前备份失败——拒绝执行恢复")
-            _docker_exec(args.container, ["rm", "-f", CONTAINER_TMP])
-            sys.exit(1)
+        alive = _psql(args.container, user, "postgres",
+                      f"SELECT 1 FROM pg_database WHERE datname='{dbname}'"
+                      ).stdout.decode("utf-8", "replace").strip()
+        if alive == "1":
+            print("覆盖本尊：先自动备份当前状态作安全网 ...")
+            b = subprocess.run([sys.executable, str(SCRIPTS / "backup_db.py"), "--no-verify"])
+            if b.returncode != 0:
+                print("覆盖前备份失败——拒绝执行恢复")
+                _docker_exec(args.container, ["rm", "-f", CONTAINER_TMP])
+                sys.exit(1)
+        else:
+            print("源库不存在（灾难场景）——现场无可保护，跳过安全网直接重建")
 
     # 3) 重建目标库（DROP / CREATE 逐条执行，不能进事务块）
     if _psql(args.container, user, "postgres",
