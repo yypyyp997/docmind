@@ -57,3 +57,14 @@ jobs:
 
       - name: pytest 全量
         run: python -m pytest
+
+  # 批次二十一（卡4 镜像版本化）：构建门禁——Dockerfile 或依赖声明坏了，
+  # 在 CI 就挡住，不带坏镜像上机。只构建不推送：单机部署没有 registry，
+  # 多机/远程拉取需求出现再加 push（触发器驱动）。
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 构建镜像
+        run: docker build -t docmind-api:ci .
