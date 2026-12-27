@@ -7,6 +7,13 @@ services:
     # log_min_duration_statement: 超 500ms 的语句逐条记入容器日志（事件流现场，
     #   与 pg_stat_statements 聚合账本互补：账本找治理对象，日志找现场证据）；
     # track_io_timing: 补 I/O 耗时计量（缓存命中之外的读写时间），开销可忽略。
+    # 批次二十三（ADR-019）服务端超时三件套：应用层超时管不住数据库里的残留
+    #   执行——客户端断线后查询照跑、长事务挂住连接不还池、锁等待无限排队。
+    #   服务端超时是最后一道闸：statement_timeout 30s 单条语句自杀线（本系统
+    #   DB 相位基线 ~15ms，30s = 2000 倍余量）；idle_in_transaction 60s 挂死
+    #   事务回收线；lock_timeout 5s 锁排队线。注意 pg_dump/pg_restore 同受此
+    #   线约束——当前数据量（dump 32.5MB）余量百倍以上，数据量增长两个数量级
+    #   再重新评估（触发器驱动）。
     command:
       - postgres
       - -c
@@ -15,6 +22,19 @@ services:
       - log_min_duration_statement=500
       - -c
       - track_io_timing=on
+      - -c
+      - statement_timeout=30000
+      - -c
+      - idle_in_transaction_session_timeout=60000
+      - -c
+      - lock_timeout=5000
+    # 批次二十三（ADR-019）容器资源防线：mem_limit 是防线不是调优——任一容器
+    # 内存失控时被内核 OOM kill（内存溢出终止）只死自己，不拖垮整机（此前
+    # 四容器均无上限，PG OOM = 全栈陪葬）。数值取"预期用量的数倍"封顶而非
+    # 精调；soak（长时间稳定性压测）数据进来后再收紧。shm_size：PG 默认
+    # /dev/shm 64MB，并行查询/大排序可能不够，256MB 标准配置。
+    mem_limit: 1g
+    shm_size: 256mb
     environment:
       POSTGRES_USER: docmind
       POSTGRES_PASSWORD: docmind123
@@ -55,6 +75,9 @@ services:
       # 两处同一密码——改密码时两行一起改。:? 语法 = 未设置直接报错拒启动
       # （fail fast，不让 API 带空密码连上去进入永久降级）。
       REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD 未在 .env 设置}@redis:6379/0"
+    # 批次二十三（ADR-019）：内存防线——Python + 检索栈实测 RSS（进程实际
+    # 内存占用）约 200-300MB，1g = 三倍余量封顶（防线非精调）。
+    mem_limit: 1g
     depends_on:
       postgres:
         condition: service_healthy
@@ -79,11 +102,16 @@ services:
     # 写入；具名卷让这笔资产显式随项目走。切换当次账本从零（旧匿名卷退役，
     # 预期现象非故障）。用量数据若未来要做 SQL 层分析再落 PG（触发器驱动，
     # 现在不做）。
+    # 批次二十三（ADR-019）：内存防线 512m——当前用量 MB 级，余量百倍。
+    # maxmemory + 驱逐策略不在此设：所有键均带 TTL，但驱逐可能误伤限流键
+    # （限流失效比内存涨满更危险），列为触发器——巡检显示 Redis 内存超
+    # 限额 70% 时再定策略（见 db_health.py 红线）。
     command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD 未在 .env 设置}", "--appendonly", "yes"]
     environment:
       # 传给容器内进程：healthcheck 取它做鉴权 ping（command 里的密码由
       # compose 插值定格，environment 这份供 shell 展开，两处同源）
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD 未在 .env 设置}
+    mem_limit: 512m
     ports:
       - "127.0.0.1:16379:6379"     # 宿主机 16379 避开常见冲突（和 PG 用 15432 同理）
     volumes:
@@ -104,6 +132,8 @@ services:
   caddy:
     image: caddy:2-alpine
     container_name: docmind-caddy
+    # 批次二十三（ADR-019）：内存防线——反向代理为轻进程，128m 封顶。
+    mem_limit: 128m
     ports:
       # 生产=443；本机演示用 8443 避免与常见占用冲突
       - "127.0.0.1:8443:8443"
