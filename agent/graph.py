@@ -10,7 +10,8 @@
   从图内逐段透出（/api/ask stream=true，SSE 真流式）
 
 messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel 抽象
-（本模块的 _QwenChatModel 封装直调 dashscope），直调 SDK 的 token 不进图的事件流。
+（实现与工厂在 agent.chat_models——本层只见 BaseChatModel 接口），直调 SDK
+的 token 不进图的事件流。
 
 批次一（并发防护）：
 - 模型调用带超时与有限重试：非流式 _generate 以「调用 + 状态码校验」为重试单元
@@ -20,8 +21,8 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
   legacy_1x/client/base_api.py kwargs.pop("request_timeout")；流式语义 = chunk 间空闲超时）
 
 批次二（可观测性）：
-- usage 记账：dashscope 响应的 usage 归一化为 LangChain 标准 usage_metadata
-  → generate 节点回传进图状态 → api 层落 Redis 三维度。批次七起浓缩/改写的
+- usage 记账：供应商响应的 usage 归一化为 LangChain 标准 usage_metadata（供应商
+  层职责）→ generate 节点回传进图状态 → api 层落 Redis 三维度。批次七起浓缩/改写的
   token 同样入账——每个会调 LLM 的节点都必须把 usage 并入 state
   （LangGraph 回传是整体覆盖不是增量，不合并就会丢账）
 
@@ -52,7 +53,7 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
 批次八（检索质量仲裁，ADR-005/006）：
 - grade 两级信号：快速通道（零 LLM：空→弱 / max≥上限→好 / max<下限→弱 /
   无精排分→fail-open 不判弱）+ 边缘带 LLM 仲裁（"这批切片能否回答问题"，
-  REWRITE_MODEL 1 次调用，失败回退批次七阈值语义）。批次七诊断：max 精排分与
+  轻模型 1 次调用，失败回退批次七阈值语义）。批次七诊断：max 精排分与
   金块是否在场几乎无关（在场最低 0.153 / 缺席最高 0.665），单一阈值假阳:真弱 =
   24:4——分数只配做带宽信号，判定交仲裁
 - grade_basis 全链路透出（JSON 响应 / done 事件 / 评估存档）：判弱/不判弱的
@@ -60,12 +61,12 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
 - 补救合并改后轮优先（retrieval.hybrid.merge_contexts）：rerank_score 跨查询
   不可比，批次七的"分数取优"曾把二轮 rank3 金块挤出（gs-069）
 - 仲裁提示词渲染前过 sanitize_context（批次四原则延伸：提示词渲染点即清洗点）
-- 精排引擎三态（RERANK_ENGINE=api|local|auto，ADR-006）：API 单点的降级路径
-  是本地 cross-encoder（retrieval/local_reranker），精排失败计数+日志可观测
+- 精排引擎选择与降级链在 retrieval.rerank_provider（本层零引擎知识，批次二十
+  五收口）；精排失败计数+日志可观测
 - 浓缩/改写提示词补锚词保留规则（gs-070：浓缩丢了 FastAPI 主体词，金块够不着）
 
 批次九（判定可复现性，ADR-005 修订记录）：
-- 仲裁链锁定 temperature=0（_query_chain/_make_llm/_QwenChatModel 三层透传）——
+- 仲裁链锁定 temperature=0（_query_chain/make_llm/ChatModel 实现三层透传）——
   判定类 LLM 调用锁采样：gs-048 探针实测，默认温度下同一输入三次判定
   [True, False, False]，评估尺子与线上行为都不可复现。生成类调用（浓缩/改写/
   问答生成）保持端点默认不动——判定与生成的采样策略分层，也不给检索链路引入新变量
@@ -91,8 +92,8 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
   bench_load（端到端） ↔ timings（进程内段级） ↔ slow_queries（SQL 层）
 
 批次十九（LLM 供应商熔断，ADR-015）：
-- _QwenChatModel 是聊天类调用的唯一收口（生成/浓缩/改写/仲裁四类、JSON 与
-  流式两形态全走这里）——熔断闸挂在这里一处覆盖全部：
+- agent.chat_models 的 ChatModel 实现是聊天类调用的唯一收口（生成/浓缩/改写/
+  仲裁四类、JSON 与流式两形态全走同一实现层）——熔断闸挂在供应商层一处覆盖全部：
   ① allow() 前置：熔断开启期 CircuitOpenError 秒级拒绝（不烧供应商不排队），
      节点既有降级契约把它转 llm_error → api 层 status=degraded 带检索结果；
      流式形态 → error 事件
@@ -104,6 +105,23 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
   而不是几分钟的白等——批次十八实测 LLM 段占 67-75%，这是故障期最大的体验
   与容量保护
 - 嵌入不进闸：storage.embedder 单次调用天然快败（2×15s 上限），api 层显式 503
+
+批次二十五（模型通道本地化，ADR-020）：
+- 三条模型通道独立开关（LLM_PROVIDER / EMBED_PROVIDER / RERANK_ENGINE），
+  云（DashScope）↔ 本地随时切换、可只切一条。供应商选择全部收口在各自的
+  供应商层（策略模式 + 工厂，业务层零供应商知识）：
+    聊天：agent.chat_models——make_llm() 工厂，cloud/local 两实现共用
+          BaseChatModel 接口与同一套熔断/重试/记账语义；本层只 import make_llm
+    嵌入：storage.embedder——embed_texts() 门面 + EmbeddingProvider 抽象
+          基类 + 工厂；调用方（searcher/api/入库/评估）只认 embed_texts
+    精排：retrieval.rerank_provider——rerank_with_fallback() 执行口 +
+          RerankFn 函数契约 + 工厂；编排层不再出现引擎判断
+- local 档 QA/REWRITE 分层合并为单模型（LLM_LOCAL_MODEL 唯一）：显存只驻留
+  一个 LLM，本地 token 免费，成本分层只剩延迟分层。
+- 嵌入双通道的空间戳防护见 storage.document_store / retrieval.searcher
+  （切 provider 必须全量重嵌入，否则查询 fail-fast 拒绝）。
+- 精排三态的 grade 阈值重校准观察项：本地精排分数尺度与 gte-rerank 不同，
+  ADR-005 局限同源。
 """
 import inspect
 import json
@@ -111,13 +129,12 @@ import re
 import time
 from typing import TypedDict
 
-from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage,AIMessageChunk, HumanMessage, SystemMessage
-from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, START, END
 
+from agent.chat_models import make_llm
 from agent.prompts.qa_prompt import QA_SYSTEM_PROMPT, QA_USER_PROMPT
 from agent.prompts.grade_prompt import ARBITER_SYSTEM_PROMPT, ARBITER_USER_PROMPT
 from agent.prompts.rewrite_prompt import (
@@ -125,9 +142,7 @@ from agent.prompts.rewrite_prompt import (
     REWRITE_SYSTEM_PROMPT, REWRITE_USER_PROMPT,
 )
 from config.settings import settings
-from utils.circuit_breaker import get_chat_breaker
 from utils.logger import get_logger
-from utils.resilience import call_with_retry, is_transient_failure
 from utils.sanitize import sanitize_context
 from utils.timing import capture_segments, merge_timings
 
@@ -240,31 +255,6 @@ def _format_history(history: list[dict]) -> str:
         lines.append(f"{i}. {role}: {(msg.get('content') or '').strip()[:500]}")
     return "\n".join(lines)
 
-def _usage_metadata(usage) -> dict | None:
-    """dashscope usage（GenerationUsage 或 dict）→ LangChain 标准 usage_metadata。
-
-    字段缺失/非法/全零 → None（无用量可记，不造数据）。
-    mock 场景的 usage 是 MagicMock，int() 会抛 TypeError → 同样归 None。
-    """
-    if not usage:
-        return None
-
-    def _get(obj, name):
-        return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
-
-    try:
-        input_tokens = int(_get(usage, "input_tokens") or 0)
-        output_tokens = int(_get(usage, "output_tokens") or 0)
-    except (TypeError, ValueError):
-        return None
-    if input_tokens <= 0 and output_tokens <= 0:
-        return None
-    return {
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "total_tokens": input_tokens + output_tokens,
-    }
-
 def _merge_usage(state_usage: dict | None, add: dict | None) -> dict | None:
     """把一次 LLM 调用的 usage 并入累计值（批次二原则：所有调用都进账本）。
 
@@ -284,171 +274,13 @@ def _pick_response(message) -> dict:
     text = message.content if isinstance(message.content, str) else str(message.content)
     return {"text": (text or "").strip(), "usage": getattr(message, "usage_metadata", None)}
 
-class _QwenChatModel(BaseChatModel):
-    """qwen 的 LangChain ChatModel 封装：直调 dashscope（阻塞 + 流式）。
-
-    存在的理由：graph 的 messages 流式模式只认 LangChain ChatModel 的
-    callback 链——把项目既有的直调 dashscope 封装进这个抽象，
-    同一张图就能同时服务 JSON 与流式两种形态（编排单源）。
-    不引第三方集成包：依赖面最小。
-    批次七（端点迁移）：现役 qwen 3.6/3.7/3.8 代全部只支持 multimodal-generation
-    端点（文本 Generation 端点报 InvalidParameter url error，探针实测），调用形态
-    随之切换；实例可按用途取不同模型：生成用主力（settings.QA_MODEL），查询理解用
-    轻模型（settings.REWRITE_MODEL）——成本分层，轻任务不烧主力模型的单价。
-
-    可靠性（批次一）：非流式 _generate 做有限重试（瞬时故障指数退避）；
-    流式 _stream 不重试。注意重试只放在 _generate 方法内是刻意的：
-    SSE 形态下 BaseChatModel.invoke 会经 _should_stream 路由到 _stream，
-    天然绕开重试——JSON 形态才走 _generate，两种形态的重试语义就此分流。
-
-    熔断（批次十九）：两种形态都过闸——allow() 前置（开启期 CircuitOpenError
-    秒级拒绝）、瞬时失败按尝试计数、成功清零/闭合。计数口径与快败语义见
-    utils.circuit_breaker 模块契约；确定性失败不计数（供应商健康问题才计）。
-
-    用量（批次二）：两种形态都把 dashscope usage 归一化后挂到消息的
-    usage_metadata 上（非流式挂 AIMessage，流式挂末帧 AIMessageChunk）。
-
-    采样（批次九）：temperature 可选字段——判定类调用（仲裁）构造时锁 0，
-    经 _payload 透传端点；None = 不携带该参数，端点默认（生成类不动）。
-    """
-
-    model_name: str = ""             # 构造时必传；_make_llm 统一解析 settings 默认
-    api_key: str = ""
-    temperature: float | None = None  # 判定类调用锁 0（批次九）；None = 端点默认（生成类不动）
-
-    @property
-    def _llm_type(self) -> str:
-        return "dashscope-multimodal"
-
-    def _convert(self, messages: list) -> str:
-        """System(规则) + Human(内容) 拼接为单段提示词文本（多模态端点单 user 消息的载荷）。"""
-        return "\n\n".join(str(m.content) for m in messages)
-
-    def _payload(self, prompt: str, stream: bool) -> dict:
-        """多模态端点请求载荷（阻塞/流式共用一份参数，差异只在 stream 分支）。
-
-        enable_thinking=False：3.7/3.8 代默认开思考（实测轻问题多烧 ~25 倍输出
-        token、首 token 延迟数秒），RAG 问答与查询理解都不需要——显式关闭
-        （3.7-plus 官方文档称限制思考开，多模态端点实测可关，批次七探针）。
-        """
-        payload = dict(
-            model=self.model_name,
-            messages=[{"role": "user", "content": [{"text": prompt}]}],
-            api_key=self.api_key,
-            request_timeout=settings.LLM_TIMEOUT_SECONDS,
-            enable_thinking=False,
-        )
-        if self.temperature is not None:
-            # 判定类锁温透传（批次九）：只在显式设置时携带，生成类载荷保持原样
-            payload["temperature"] = self.temperature
-        if stream:
-            payload.update(stream=True, incremental_output=True)
-        return payload
-
-    @staticmethod
-    def _resp_text(resp) -> str:
-        """多模态端点响应 → 正文：choices[0].message.content 是 [{'text': ...}] 列表。
-
-        思考关闭时 content 只含 text 块；思维链走 message.reasoning_content
-        独立字段，不混进正文。
-        """
-        content = resp.output.choices[0].message.content
-        if isinstance(content, list):
-            return "".join(i.get("text", "") for i in content if isinstance(i, dict))
-        return str(content or "")
-
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
-        """阻塞生成：调用 + 状态码校验一起作为重试单元（瞬时故障有限重试）。
-
-        熔断接线（批次十九）：allow() 在重试循环之外——开启期的拒绝不进
-        重试、不计失败（熔断器自己抛的信号不是供应商反馈）；重试期间每次
-        瞬时失败经 on_retry 计数，打满后的最后一次在 except 补计
-        （on_retry 只覆盖非末次尝试——两种路径合起来恰好每次失败计 1）。
-        """
-        import dashscope
-        prompt = self._convert(messages)
-        breaker = get_chat_breaker()
-        breaker.allow()
-
-        def _call() -> tuple[str, dict | None]:
-            resp = dashscope.MultiModalConversation.call(**self._payload(prompt, stream=False))
-            if resp.status_code != 200:
-                raise RuntimeError(f"API {resp.code}: {resp.message}")
-            return self._resp_text(resp).strip(), _usage_metadata(resp.usage)
-
-        def _on_retry(attempt: int, exc: Exception) -> None:
-            logger.warning("LLM 瞬时失败，第 %s 次重试: %s", attempt, exc)
-            breaker.record_failure(exc)
-
-        try:
-            text, usage_md = call_with_retry(_call, on_retry=_on_retry)
-        except Exception as e:
-            if is_transient_failure(e):
-                breaker.record_failure(e)
-            raise
-        breaker.record_success()
-        return ChatResult(generations=[ChatGeneration(
-            message=AIMessage(content=text, usage_metadata=usage_md))])
-
-    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
-        """流式生成：逐段产出，不重试（断流重发 = 客户端收到重复 token）。
-
-        熔断接线（批次十九）：allow() 前置——开启期 ask_stream 收到 error
-        事件（秒级），不烧供应商；整流完整消费才算成功（中途断流按瞬时
-        失败计数）。客户端主动断开（GeneratorExit）不算——那是调用方行为
-        不是供应商健康问题（GeneratorExit 是 BaseException，except 不接）。
-
-        usage 记账（批次七端点迁移后修订）：多模态流式每帧都带累计 usage，
-        而 LangChain 聚合 chunk 时 usage_metadata 逐帧相加（实测）——只在收尾帧
-        （finish_reason 非 null）挂账，聚合结果即真实总用量。
-        """
-        import dashscope
-        breaker = get_chat_breaker()
-        breaker.allow()
-        prompt = self._convert(messages)
-        responses = dashscope.MultiModalConversation.call(**self._payload(prompt, stream=True))
-        try:
-            for resp in responses:
-                if resp.status_code != 200:
-                    raise RuntimeError(f"API {resp.code}: {resp.message}")
-                delta = self._resp_text(resp)
-                # 多模态流式每帧都带累计 usage（旧 Generation 仅末帧带）——LangChain
-                # 聚合 chunk 时 usage_metadata 逐帧相加（实测），中间帧挂账会把账本
-                # 加成天价。只在收尾帧（finish_reason 非 null）挂账，对齐批次二
-                # 「usage 挂末帧」的记账契约。
-                finish = getattr(resp.output.choices[0], "finish_reason", None)
-                usage_md = (_usage_metadata(resp.usage)
-                            if finish not in (None, "", "null") else None)
-                if delta or usage_md:
-                    yield ChatGenerationChunk(message=AIMessageChunk(
-                        content=delta, usage_metadata=usage_md))
-            breaker.record_success()
-        except Exception as e:
-            if is_transient_failure(e):
-                breaker.record_failure(e)
-            raise
-
-def _make_llm(model_name: str | None = None,
-              temperature: float | None = None) -> _QwenChatModel:
-    """构造聊天模型实例（独立函数：测试替换点）。
-
-    不传 → 主力（settings.QA_MODEL）；浓缩/改写显式传 REWRITE_MODEL——
-    成本分层，模型名一律走配置（qwen-turbo 下线事故后不再写死）。
-    temperature：判定类调用（仲裁）传 0 锁采样（批次九）；生成类不传（端点默认）。
-    """
-    return _QwenChatModel(
-        model_name=model_name or settings.QA_MODEL,
-        api_key=settings.DASHSCOPE_API_KEY.get_secret_value(),
-        temperature=temperature,
-    )
-
 def _query_chain(system_prompt: str, user_prompt: str,
                  temperature: float | None = None):
     """查询理解链工厂（LCEL）：prompt | 轻模型（强制非流式）| 取文本+usage。
 
     浓缩/改写/仲裁共用这条装配线，四个不变量收拢一处：流式隔离、轻模型选择、
     usage 取回、判定锁温（temperature 只由仲裁传入，批次九）——改公共行为只改这里。
-    函数内构建（每次调用新建）：设置读取与测试替换都走 _make_llm，
+    函数内构建（每次调用新建）：设置读取与测试替换都走 make_llm 工厂，
     与检索层 lazy import 的隔离思路一致。
     bind(stream=False)：BaseChatModel 的显式短路（kwargs 里带 stream 优先判定）——
     LangGraph 流式执行时节点内 Runnable 经 contextvar 继承图的流式回调，
@@ -459,7 +291,7 @@ def _query_chain(system_prompt: str, user_prompt: str,
         ("human", user_prompt),
     ])
     return (prompt
-            | _make_llm(settings.REWRITE_MODEL, temperature=temperature).bind(stream=False)
+            | make_llm(settings.REWRITE_MODEL, temperature=temperature).bind(stream=False)
             | _pick_response)
 
 def _condense_chain():
@@ -514,7 +346,7 @@ def _arbiter_answerable(question: str, contexts: list[dict]) -> tuple[bool | Non
 def _prepare_query(state: QAState) -> dict:
     """查询理解第一跳（批次七）：多轮浓缩（指代消解），单轮直通零调用。
 
-    - history 非空且开关开 → LCEL 浓缩链（REWRITE_MODEL，1 次调用）：
+    - history 非空且开关开 → LCEL 浓缩链（轻模型，1 次调用）：
       "第二点展开说说"这类指代追问按字面检索必然跑偏，先浓缩成独立检索式
     - 单轮 / 开关关 → 直通，零额外调用（成本有界的第一层）
     - 浓缩失败（LLM 异常/空输出）→ 保留原问题继续（降级不阻断）
@@ -558,7 +390,7 @@ def _grade(state: QAState) -> dict:
       无分数（精排降级）→ 不判弱（no_score_fail_open，批次七 fail-open 契约不变）
     - 边缘带 margin 快过（批次十三）：top1-top2 分差 ≥ GRADE_MARGIN_MIN → 好
       （fast_pass_margin，零 LLM——仅在仲裁开启时生效，批次七复现档不受影响）
-    - 边缘带 → LLM 仲裁（这批切片能否回答；REWRITE_MODEL 轻模型 1 次调用）；
+    - 边缘带 → LLM 仲裁（这批切片能否回答；轻模型 1 次调用）；
       仲裁失败回退批次七阈值语义（arbiter_error_fallback）——已知基线，不新造行为
     - GRADE_ARBITER_ENABLED=False → 纯阈值判定（threshold，批次七行为，A/B 归因用）
     开关关 → 不评估（kill switch = 批次六行为原样，信号也不产生）。
@@ -659,7 +491,7 @@ def _generate(state: QAState, config: RunnableConfig) -> dict:
     清洗只作用于提示词文本；state["contexts"] 保持原始内容，sources 溯源
     展示的是文档原貌（显示层不是注入面）。
 
-    熔断快败（批次十九）：熔断开启期 _QwenChatModel 抛 CircuitOpenError →
+    熔断快败（批次十九）：熔断开启期 ChatModel 实现抛 CircuitOpenError →
     落进既有 except 契约转 llm_error → api 层返回 degraded（带检索结果，
     秒级）。浓缩/改写/仲裁的调用方同样按各自既有降级分支快败，主链路不阻断。
     """
@@ -685,7 +517,7 @@ def _generate(state: QAState, config: RunnableConfig) -> dict:
             "injection_flagged": 0,
         }
 
-    llm = _make_llm(settings.QA_MODEL)
+    llm = make_llm(settings.QA_MODEL)
     messages = [
         SystemMessage(content=QA_SYSTEM_PROMPT),
         HumanMessage(content=QA_USER_PROMPT.format(

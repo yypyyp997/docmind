@@ -145,4 +145,11 @@ def init_tables():
             cur.execute("ALTER TABLE chunks ADD COLUMN IF NOT EXISTS embedding vector(1024)")
             cur.execute("ALTER TABLE chunks ADD COLUMN IF NOT EXISTS tsv tsvector")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING GIN (tsv)")
+            # 批次二十五（ADR-020）向量空间戳：documents 行记嵌入来源（cloud/local）。
+            # 嵌入模型决定向量语义空间——云 text-embedding-v4 与本地 bge 即使同为
+            # 1024 维，空间也互不可比，混用 = 检索静默垃圾结果。ALTER 带 DEFAULT
+            # 会把存量行回填 'cloud'（当前库里全是 text-embedding-v4 的向量，正确）。
+            # 查询侧校验见 document_store.embed_space_ok / searcher 开头对账。
+            cur.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS "
+                        "embed_provider TEXT NOT NULL DEFAULT 'cloud'")
         conn.commit()

@@ -8,11 +8,10 @@ metadata filter 顺路支持：doc_name 参数可按文档过滤（企业 RAG �
 - 召回：HYBRID_ENABLED 开 → 向量 + 全文 → RRF 融合（hybrid_recall）；
         关 → 纯向量（批次五前行为，kill switch 回退路径）；
         全文通道异常 → 降级纯向量 + hybrid_degraded 计数（对标"降级默认放行"）
-- 精排：引擎三态（批次八，ADR-006）——RERANK_ENGINE=api（DashScope gte-rerank，
-        默认）/ local（本地 cross-encoder）/ auto（API 失败降级本地再降召回序，
-        生产推荐值）。精排失败计数（rerank_degraded）+ 日志——批次七前是静默
-        降级（无观测），批次八对齐 hybrid_degraded 先例；降级返回召回序
-        （召回 RRF 序），检索不因精排挂而失败
+- 精排：统一契约经 retrieval.rerank_provider 执行（批次二十五收口）——引擎三态
+        （RERANK_ENGINE=api|local|auto，ADR-006）、失败降级链、rerank_degraded
+        计数全部在供应商层；本编排层零引擎知识，一行调用（批次八的引擎判断
+        已从本文件移出）
 - 分组权限（批次十一，ADR-008）：allowed_groups = 可见分组前缀白名单，
         向量与全文两条召回通道在 SQL 层同源收窄（检索前过滤，非检索后丢弃）；
         None = 不过滤（评估 harness 与既有调用方的现行为）
@@ -20,14 +19,21 @@ metadata filter 顺路支持：doc_name 参数可按文档过滤（企业 RAG �
 段级耗时自报（批次十八，ADR-014）：本层的段经 utils.timing.segment 写进
 当前采集缓冲——embed_ms（查询向量化）/ vector_ms（向量召回 SQL）/
 fulltext_ms 在 hybrid 内 / recall_ms（召回整体，混合或纯向量）/ rerank_ms
-（精排，api 与本地兜底都计入）。没人捕获时（评估 harness、直连调用）
+（精排整体，含 auto 的降级尝试）。没人捕获时（评估 harness、直连调用）
 零副作用；签名不变。
+
+向量空间戳校验（批次二十五，ADR-020）：库中每行 documents.embed_provider
+记录向量产自哪个嵌入通道（cloud/local），search() 开头对账（毫秒级 DISTINCT），
+不一致抛 EmbeddingError 带重嵌入指引——云/本地嵌入模型即使同为 1024 维，
+语义空间也互不可比，混用 = 检索静默垃圾结果，宁拒检不混检。
+hybrid_recall 的向量通道内部也走本模块 search()（单一收口），混合与纯向量
+两条召回路径共享同一校验。
 """
 
 from utils.logger import get_logger
 from utils.timing import segment
 from storage.db import get_connection
-from storage.embedder import embed_texts
+from storage.embedder import EmbeddingError, embed_texts
 
 logger = get_logger("retrieval.searcher")
 
@@ -43,10 +49,22 @@ def search(query: str, top_k: int = 5, doc_name: str | None = None,
     :param allowed_groups: 可选，可见分组前缀白名单（批次十一 ACL；None = 不过滤，
                            空列表 = 什么都不可见——fail-safe 方向）
     :return: 字典列表，含 chunk_id/heading_path/content/page/doc_name/distance
-    :raises EmbeddingError: 查询向量化失败
+    :raises EmbeddingError: 查询向量化失败；库内向量空间与当前嵌入配置失配
+                            （切嵌入通道后未重嵌入——fail-fast 拒检，批次二十五）
     """
     if not query or not query.strip():
         return []
+
+    # 批次二十五（ADR-020）：向量空间对账——库中向量产自哪个嵌入通道与当前
+    # EMBED_PROVIDER 不一致时 fail-fast，重嵌入指引在异常消息里。库空恒通过
+    # （首入库前无约束）；DISTINCT 在 documents 行数量级（203 行），毫秒级开销。
+    # 惰性导入：document_store 牵连 Redis 缓存模块，不加重本模块的导入面。
+    from storage.document_store import embed_space_ok
+    ok, space = embed_space_ok()
+    if not ok:
+        raise EmbeddingError(
+            f"向量空间失配：{space}。切换嵌入通道后必须全量重嵌入："
+            "python scripts/ingest_docs.py --rebuild --yes")
 
     if query_vector is not None:
         qvec = query_vector           # 外部传入复用：无向量化，embed_ms 缺席 = 未执行
@@ -95,7 +113,7 @@ def search_with_rerank(query: str, recall_k: int = 20, top_n: int = 3,
                        doc_name: str | None = None,
                        query_vector: list[float] | None = None,
                        allowed_groups: list[str] | None = None) -> list[dict]:
-    """两阶段检索：第一阶段混合召回（可开关、可降级），第二阶段精排（引擎三态）。
+    """两阶段检索：第一阶段混合召回（可开关、可降级），第二阶段精排（统一契约）。
 
     - HYBRID_ENABLED=True：召回 = RRF(向量 recall_k, 全文 FULLTEXT_K)
       → 融合池 = 向量∪全文并集（RRF 序，不截断——向量中段金块必须全量进精排，
@@ -103,13 +121,13 @@ def search_with_rerank(query: str, recall_k: int = 20, top_n: int = 3,
     - HYBRID_ENABLED=False：召回 = 纯向量（kill switch 回退路径）
     - 全文通道异常：降级纯向量 + hybrid_degraded 计数（retrieval 层自报——
       降级事实在召回层产生，对标 save_document 内部 bump_kb_version 的先例）
-    - 精排引擎（批次八）：api = DashScope gte-rerank（默认）；local = 本地
-      cross-encoder（离线/对比评估）；auto = API 失败 → 本地兜底 → 召回序
-      （降级链每一跳都不阻断，rerank_degraded 计数主引擎失败）
+    - 精排（批次二十五收口）：rerank_with_fallback 统一执行口——引擎三态
+      （api|local|auto）、失败降级链（auto = API 失败 → 本地兜底 → 召回序）、
+      rerank_degraded 计数全部在 rerank_provider 供应商层，本层零引擎判断
     - 分组权限（批次十一）：allowed_groups 原样透传召回层（None = 不过滤）
     - 段级耗时（批次十八）：召回整体记 recall_ms（混合或纯向量都算），
-      精排记 rerank_ms（主引擎与 auto 的本地兜底都计入——降级尝试也是真实成本）
-    :raises EmbeddingError: 查询向量化失败
+      精排整体记 rerank_ms（含 auto 的降级尝试——降级尝试也是真实成本）
+    :raises EmbeddingError: 查询向量化失败；向量空间失配（批次二十五空间戳校验）
     """
     from config.settings import settings
     from retrieval.hybrid import hybrid_recall
@@ -134,26 +152,8 @@ def search_with_rerank(query: str, recall_k: int = 20, top_n: int = 3,
             recall = search(query, top_k=recall_k, doc_name=doc_name,
                             query_vector=query_vector, allowed_groups=allowed_groups)
 
-    from retrieval.reranker import rerank
-    from retrieval.local_reranker import rerank_local
-    engine = settings.RERANK_ENGINE
-    try:
-        if engine == "local":
-            with segment("rerank_ms"):
-                return rerank_local(query, recall, top_n=top_n)
-        with segment("rerank_ms"):
-            return rerank(query, recall, top_n=top_n)
-    except Exception as primary_err:
-        # 精排失败（API 故障 / 本地依赖缺失）——批次八起计数+日志可观测
-        # （批次七前是静默 except，stats 看不见精排在挂），降级召回序不阻断
-        from storage.usage import incr_rerank_degraded
-        incr_rerank_degraded()
-        logger.warning("精排失败（engine=%s），降级召回序: %s", engine, primary_err)
-        if engine == "auto":
-            # 本地兜底（依赖缺失/推理失败时再降召回序——降级链最后一跳）
-            try:
-                with segment("rerank_ms"):
-                    return rerank_local(query, recall, top_n=top_n)
-            except Exception as fallback_err:
-                logger.warning("本地精排兜底也失败: %s", fallback_err)
-        return recall[:top_n]
+    # 精排执行收口在 rerank_provider（批次二十五）：引擎选择、auto 降级链、
+    # rerank_degraded 计数全部在供应商层——编排层零引擎知识，一行调用。
+    from retrieval.rerank_provider import rerank_with_fallback
+    with segment("rerank_ms"):
+        return rerank_with_fallback(query, recall, top_n=top_n)

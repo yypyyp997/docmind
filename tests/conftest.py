@@ -26,6 +26,14 @@ os.environ.setdefault("ENV", "test")
 # 用）——环境变量优先于 .env，这里显式钉空 = 套件恒为开发模式；需要认证态的
 # 用例自行 monkeypatch api.main.API_KEY（既有认证测试就是这么做的）
 os.environ["API_KEY"] = ""
+# 模型通道钉云端 mock 档（批次二十五）：.env 的三开关是部署档位，不是测试档位——
+# 套件里所有 LLM mock 都打在 dashscope.MultiModalConversation.call 上，嵌入/精排
+# 的既有测试同样以云端通道为前提。若放任 .env 的 local 档流进来，make_llm 会真发
+# HTTP 到 Ollama、嵌入会真加载本地模型——测试变真推理，几分钟都不够跑。
+# 本地通道的行为验证属于部署验证（RUNBOOK 冒烟/回归），不进单测。
+os.environ["LLM_PROVIDER"] = "cloud"
+os.environ["EMBED_PROVIDER"] = "cloud"
+os.environ["RERANK_ENGINE"] = "api"
 
 import pytest
 

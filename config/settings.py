@@ -30,6 +30,24 @@ class Settings(BaseSettings):
     QA_MODEL: str = "qwen3.7-plus"          # 主力模型：生成 + 忠实度 judge
     REWRITE_MODEL: str = "qwen3.7-flash"    # 浓缩/改写/仲裁轻模型（成本分层：轻任务用便宜快模型）
 
+    # ---- 模型通道开关（批次二十五，ADR-020：本地/云双通道）----
+    # 三条通道各自独立开关，云（DashScope）↔ 本地随时切换、可只切一条：
+    # - LLM_PROVIDER：生成/浓缩/改写/仲裁的聊天模型。local 档统一用
+    #   LLM_LOCAL_MODEL 单模型（QA/REWRITE 的成本分层在本地档合并——显存只驻留
+    #   一个 LLM，本地 token 不要钱，分层的意义只剩延迟）；cloud 档沿用上面两行。
+    # - EMBED_PROVIDER：查询与文档向量化。⚠️ 嵌入模型决定向量语义空间——切开关
+    #   后库里旧向量立即失配（searcher 空间戳校验拦截，不静默出垃圾结果），
+    #   必须跟一次全量重嵌入：python scripts/ingest_docs.py --rebuild --yes。
+    #   两个档位模型都是 1024 维（vector(1024) 列约束）。
+    # - RERANK_ENGINE：api|local|auto（批次八已有，此处不再新增）。⚠️ 本地
+    #   bge-reranker 的分数尺度与 gte-rerank 不同，grade 带宽阈值按 gte 校准——
+    #   切 local 后观察 grade_basis 分布，必要时金标准离线重跑重校准。
+    LLM_PROVIDER: str = Field("cloud", pattern="^(cloud|local)$")
+    LLM_BASE_URL: str = "http://127.0.0.1:11434/v1"   # Ollama（本地模型运行器）OpenAI 兼容端点
+    LLM_LOCAL_MODEL: str = "qwen3:8b"                 # Ollama 模型名（ollama pull qwen3:8b）
+    EMBED_PROVIDER: str = Field("cloud", pattern="^(cloud|local)$")
+    EMBED_LOCAL_MODEL: str = "BAAI/bge-large-zh-v1.5"  # 1024 维中文嵌入，与 text-embedding-v4 对齐
+
     # ---- 数据库（占位符默认值：.env 加载后必被覆盖）----
     DATABASE_URL: str = "postgresql://docmind:***@127.0.0.1:15432/docmind"
     TEST_DATABASE_URL: str = "postgresql://docmind:***@127.0.0.1:15432/docmind_test"

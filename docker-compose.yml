@@ -70,6 +70,10 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql://docmind:docmind123@postgres:5432/docmind
+      # 批二十五：容器内本地模型（嵌入/精排）权重下载走国内镜像站——官方源
+      # 元请求能通但大文件传输慢且断续，实测卡住检索（第一次向量化等权重下完
+      # 才开始）。宿主机跑重嵌入同样需要：$env:HF_ENDPOINT="https://hf-mirror.com"
+      HF_ENDPOINT: https://hf-mirror.com
       # 批次二十一：Redis 密码进 URL（:密码@ 形态）。compose 从 .env 读
       # REDIS_PASSWORD 做插值；宿主机侧（pytest/脚本）走 .env 里的 REDIS_URL，
       # 两处同一密码——改密码时两行一起改。:? 语法 = 未设置直接报错拒启动
@@ -77,13 +81,16 @@ services:
       REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD 未在 .env 设置}@redis:6379/0"
     # 批次二十三（ADR-019）：内存防线——Python + 检索栈实测 RSS（进程实际
     # 内存占用）约 200-300MB，1g = 三倍余量封顶（防线非精调）。
-    mem_limit: 1g
+    mem_limit: 4g   # 批二十五：GPU 档正常时余量充足；CUDA 不可用回退 CPU 时权重进内存（嵌入1.3+精排1.1+torch0.5GB）也不撞线
+    gpus: all
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
     restart: unless-stopped
+    volumes:
+      - hf_cache:/root/.cache/huggingface   # 批二十五：HF（HuggingFace，模型社区）缓存持久化
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
       interval: 30s
@@ -151,3 +158,4 @@ volumes:
   redis_data:
   caddy_data:
   caddy_config:
+  hf_cache:

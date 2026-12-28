@@ -9,7 +9,8 @@ ENV PYTHONUNBUFFERED=1
 # ===== 先只复制依赖清单再安装：利用层缓存 =====
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
-
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu128
+RUN pip install --no-cache-dir sentence-transformers -i https://pypi.tuna.tsinghua.edu.cn/simple
 # ===== 复制项目代码（.dockerignore 在这里生效）=====
 COPY . .
 

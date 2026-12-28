@@ -78,3 +78,21 @@ LLM（大语言模型）供应商熔断见 ADR-015（连续瞬时失败快败 + 
 - Redis 持久化（卡2）：appendonly 每秒刷盘（最多丢 1 秒写入）+ 具名卷 redis_data
 - 备份自动化（卡3）：任务计划每日 03:30 跑 `scripts/backup_daily.ps1`（日志 `logs/backup_daily.log`、最近结果 `logs/backup_last_status.txt`、失败弹系统通知）；手动立即备份也跑它
 - 镜像版本化（卡4）：运行版本由 .env 的 API_IMAGE_TAG（git 短哈希）决定——部署 `powershell -File scripts\deploy.ps1`；回滚 `powershell -File scripts\rollback.ps1`（无参数回上一版，`-Target <哈希>` 指定；秒级不重新构建）；CI 增 image 构建门禁作业（只构建不推送）
+
+灾备演练见 ADR-018（批次二十二）：
+- 演练剧本：`python scripts/drill_disaster_recovery.py --confirm-gone`（七阶段全链路；--confirm-gone 授权真删主库，api 必须先停）；季度跑一次
+- 恢复：临时验证库 `python scripts/restore_db.py backups/<文件>.dump`；覆盖本尊 `--target docmind --yes`（先停 api；源库已不存在时自动跳过安全网——灾难分支见 ADR-018 教训 1）
+- 演练实测（2026-12-24）：44s 全链路七阶段全 PASS（32.5MB dump + 语料 208 文件逐字节一致 + 重建 34.1s）
+
+数据库稳定性防线见 ADR-019（批次二十三）：
+- 服务端超时三件套（statement_timeout（单条语句超时）30s / 挂死事务回收 60s / 锁等待 5s）compose（容器编排）装配；容器内存限额四容器全配——OOM（内存溢出）只死自己不陪葬
+- 资源巡检：`python scripts/db_health.py --out`（七段体检 + 五条红线，退出码可接告警；能发现防线被拆）
+- 与慢查询监控（ADR-012）分工：slow_queries 管语句健康，db_health 管库与容器健康
+
+模型通道本地化见 ADR-020（批次二十五，欠费事故驱动的灾备能力）：
+- 三通道开关在 `.env` 第一区（切档速查）：全云端 `cloud/cloud/api`；全本地 `local/local/local`（当前）；只切生成 = 改 `LLM_PROVIDER` 一行。改完生效：`docker compose up -d --force-recreate api`
+- **嵌入切档必须全量重嵌入**（空间戳防线，失配 = 503 带指引）：`python scripts/ingest_docs.py --rebuild --yes`
+- 模型下载一律走国内镜像站：容器 compose 已设 `HF_ENDPOINT`（HuggingFace 端点镜像）；宿主机 `setx HF_ENDPOINT "https://hf-mirror.com"`（对新终端生效）——官方源大文件传输会卡死（教训 1）
+- GPU（图形处理器）档显存账本（实测）：qwen3:8b 6.4GB + 嵌入 1.3GB + 精排 1.1GB ≈ 8.8GB / 16GB；api 容器 `mem_limit: 4g` 防 CUDA 回退 CPU 时 OOM（内存溢出）
+- 容量基线变化：本地通道 search 吞吐 5.3 req/s（p50 6.0s，单卡 GPU 推理串行化排队）vs 云端 40.8 req/s（ADR-016）；故障形态从 503 快败变为慢而不败；个位数并发负载够用，升级触发器见 ADR-020
+- 评估与冒烟判读三防：响应缓存 TTL（存活时间）600s 内「秒回」= 缓存命中；首次请求长等待 = 模型冷加载（非挂死，看 timings 段级）；长跑前 `powercfg /change standby-timeout-ac 0` 防睡眠中断

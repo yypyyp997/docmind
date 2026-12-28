@@ -23,12 +23,18 @@ Redis 故障期间缓存读写一起降级，不存在"没失效但还在服务"
 （to_tsvector('simple', 分词拼接文本)，GIN 索引见 db.init_tables）。
 已知运维约束：历史文档的 tsv 为空（增量哈希跳过不回填）——schema 变更后
 必须跑一次全量重建（scripts/ingest_docs.py --rebuild --yes，唯一入库通道）。
+
+向量空间戳（批次二十五，ADR-020）：documents.embed_provider 记录该文档
+向量产自哪个嵌入通道（cloud/local，init_tables 的 ALTER 带默认回填存量行）。
+入库时随 UPSERT 写入当前配置；查询侧经 embed_space_ok 对账——不一致 fail-fast
+（云/本地模型即使同为 1024 维，语义空间也互不可比，混用 = 检索静默垃圾结果）。
 """
 import json
 from storage.embedder import embed_texts
 from storage.cache import bump_kb_version
 from storage.db import get_connection, init_tables
 from storage.fulltext import to_tsvector_text
+from config.settings import settings
 from utils.exceptions import StorageError
 import hashlib
 
@@ -43,6 +49,26 @@ def get_stored_hash(doc_name: str) -> str | None:
             cur.execute("SELECT content_hash FROM documents WHERE doc_name = %s", (doc_name,))
             row = cur.fetchone()
     return row[0] if row else None
+
+def embed_space_ok() -> tuple[bool, str]:
+    """向量空间对账（批次二十五）：库中向量空间与当前嵌入配置是否一致。
+
+    :return: (一致?, 空间说明)。库空 = 无约束恒一致；不一致的调用方
+             （searcher）抛 EmbeddingError 带重嵌入指引——fail-fast，
+             绝不让云/本地向量混着比出一个看似正常的垃圾排序。
+    """
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT DISTINCT embed_provider FROM documents")
+            rows = [r[0] for r in cur.fetchall()]
+    if not rows:
+        return True, "（库空，无空间约束）"
+    if len(rows) > 1:
+        return False, f"库内空间混杂 {rows}"
+    stored = rows[0]
+    if stored != settings.EMBED_PROVIDER:
+        return False, f"库={stored} 配置={settings.EMBED_PROVIDER}"
+    return True, stored
 
 def save_document(doc_name: str, chunks: list, content_hash: str | None = None) -> int:
     """保存文档 + 全部 Chunk + 向量化 + 全文向量（单事务原子化 + 并发安全）。
@@ -61,16 +87,18 @@ def save_document(doc_name: str, chunks: list, content_hash: str | None = None) 
     with get_connection() as conn:
         with conn.cursor() as cur:
             # 文档登记：单条 UPSERT——并发同文档在此排队拿行锁，
-            # 冲突路径更新原行（id 稳定），不存在撞 UNIQUE 的窗口
+            # 冲突路径更新原行（id 稳定），不存在撞 UNIQUE 的窗口。
+            # embed_provider（批次二十五）：本批向量产自当前配置的嵌入通道
             cur.execute(
-                """INSERT INTO documents (doc_name, total_chunks, content_hash)
-                   VALUES (%s, %s, %s)
+                """INSERT INTO documents (doc_name, total_chunks, content_hash, embed_provider)
+                   VALUES (%s, %s, %s, %s)
                    ON CONFLICT (doc_name) DO UPDATE
                    SET total_chunks = EXCLUDED.total_chunks,
                        content_hash = EXCLUDED.content_hash,
+                       embed_provider = EXCLUDED.embed_provider,
                        ingested_at = NOW()
                    RETURNING id""",
-                (doc_name, len(chunks), content_hash),
+                (doc_name, len(chunks), content_hash, settings.EMBED_PROVIDER),
             )
             doc_id = cur.fetchone()[0]
             # 全量替换 chunk：删旧插新都在文档行锁的保护范围内（本事务 commit 前不释放）
@@ -93,15 +121,17 @@ def save_document(doc_name: str, chunks: list, content_hash: str | None = None) 
     return len(chunks)
 
 def list_documents() -> list[dict]:
-    """列出全部已入库文档（名称、块数、入库时间）。"""
+    """列出全部已入库文档（名称、块数、入库时间、向量空间）。"""
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT doc_name, total_chunks, ingested_at FROM documents ORDER BY ingested_at DESC"
+                "SELECT doc_name, total_chunks, ingested_at, embed_provider "
+                "FROM documents ORDER BY ingested_at DESC"
             )
             rows = cur.fetchall()
     return [
-        {"doc_name": r[0], "total_chunks": r[1], "ingested_at": str(r[2])}
+        {"doc_name": r[0], "total_chunks": r[1], "ingested_at": str(r[2]),
+         "embed_provider": r[3]}
         for r in rows
     ]
 
