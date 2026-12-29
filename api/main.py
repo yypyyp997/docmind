@@ -73,6 +73,8 @@ from pydantic import BaseModel, Field
 from config.settings import groups_for_clearance, settings
 from utils.logger import get_logger, request_id_var
 from utils.timing import capture_segments, merge_timings, segment
+from pathlib import Path
+from fastapi.staticfiles import StaticFiles
 
 logger = get_logger("api")
 
@@ -83,6 +85,9 @@ app = FastAPI(
     description="企业文档知识库：语义检索 + 入库管理",
     version="0.4.0",
 )
+
+# 批次二十六：演示前端（web/ 三文件，无构建链）；__file__ 锚定不依赖 WORKDIR（工作目录）
+app.mount("/app", StaticFiles(directory=str(Path(__file__).resolve().parent.parent / "web"), html=True), name="demo")
 
 
 @app.middleware("http")
@@ -213,12 +218,14 @@ def make_rate_limiter(scope: str):
             )
     return _rate_limit
 
-
 @app.get("/health")
 def health():
     """存活探针（无认证——负载均衡/容器编排用）"""
-    return {"status": "ok"}
-
+    # 批次二十六：三通道档位（ADR-020）供演示页徽标展示；仅档位字符串无敏感信息
+    return {"status": "ok",
+            "llm_provider": settings.LLM_PROVIDER,
+            "embed_provider": settings.EMBED_PROVIDER,
+            "rerank_engine": settings.RERANK_ENGINE}
 
 @app.get("/health/deep", dependencies=[Depends(verify_api_key)])
 def health_deep():

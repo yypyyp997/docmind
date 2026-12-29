@@ -39,7 +39,7 @@ blocks = get_parser("sample_docs/手册.pdf").parse("sample_docs/手册.pdf")
 for b in blocks:
     print(f"[{b.kind}] {b.doc_name} p{b.page}: {b.content[:50]}...")
 ```
-完整链路（检索问答）Phase 3 后补充。
+完整链路已可用：**演示前端** `https://localhost:8443/app/`（本机调试面 `http://127.0.0.1:8001/app/`；首次输入 API Key，选型见 ADR-021）——流式回答 + 引用来源 + 分段耗时全可视化；API 形态见下方运维节的认证与端点说明。
 
 ## 评估
 见 [evaluation/](evaluation/) —— 评估驱动迭代，每期基线对照。三层尺子：

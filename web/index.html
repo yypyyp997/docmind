@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DocMind · 企业文档知识库</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">DocMind</span>
+      <span class="subtitle">企业文档 RAG（检索增强生成）问答</span>
+    </div>
+    <div class="badges" id="badges" title="模型通道档位（ADR-020）">
+      <span class="badge" id="badge-llm">LLM …</span>
+      <span class="badge" id="badge-embed">嵌入 …</span>
+      <span class="badge" id="badge-rerank">精排 …</span>
+    </div>
+    <div class="controls">
+      <input type="password" id="apikey" placeholder="API Key（首次输入，本地记住）" autocomplete="off">
+      <button id="clear-session" title="结束当前会话，开始新对话">新会话</button>
+    </div>
+  </header>
+
+  <main id="chat" class="chat">
+    <div class="welcome" id="welcome">
+      <h2>问问你的企业文档</h2>
+      <p>检索、精排、生成全程可见：每条回答下方展示引用来源与分段耗时。</p>
+    </div>
+  </main>
+
+  <footer class="composer">
+    <textarea id="input" rows="2" placeholder="输入问题，Enter 发送 / Shift+Enter 换行"></textarea>
+    <button id="send">发送</button>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

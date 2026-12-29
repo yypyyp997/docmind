@@ -119,6 +119,9 @@ def init_tables():
     """
     with get_connection() as conn:
         with conn.cursor() as cur:
+            # 批次二十六销项：新库自动启用 pgvector（幂等；此前新库要手动执行）
+            cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            conn.commit()
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS documents (
                      id SERIAL             PRIMARY KEY,

@@ -574,7 +574,7 @@ class TestMultiTurn:
         mock_llm_call.return_value = _mock_llm("好的 [1]。\n来源: [1]")
         from agent.graph import ask
         ask("深蹲要注意什么？")
-        assert "（无，本轮为会话首轮）" in mock_llm_call.call_args.kwargs["messages"][0]["content"][0]["text"]
+        assert "本轮是会话首轮" in mock_llm_call.call_args.kwargs["messages"][0]["content"][0]["text"]
 
 class TestAskStream:
     def _stream(self, question="深蹲要注意什么？", history=None, session_id="s1",

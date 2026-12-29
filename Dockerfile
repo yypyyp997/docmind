@@ -16,4 +16,8 @@ COPY . .
 
 EXPOSE 8000
 
-CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# 批次二十六：--proxy-headers 信任反代转发头——Caddy 终结 TLS（传输层安全）后以
+# http 转发进来，uvicorn 默认不信任 X-Forwarded-Proto（转发协议头，且默认只信
+# 127.0.0.1 来源），StaticFiles 目录重定向（/app → /app/）会把 Location 拼成
+# http://，浏览器跳回 http 撞 TLS 端口报错；compose 内网全部可信来源，取 *。
+CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]

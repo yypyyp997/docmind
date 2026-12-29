@@ -248,7 +248,9 @@ def _format_context(contexts: list[dict]) -> str:
 def _format_history(history: list[dict]) -> str:
     """历史消息 → 提示词文本块（带序号，模型能分清时序）。"""
     if not history:
-        return "（无，本轮为会话首轮）"
+        return ("（无历史——本轮是会话首轮。若用户问题提到\"上面/刚才/之前\"的内容，"
+                "那些内容并不存在：绝不编造，向用户说明这是新会话、尚无上文，"
+                "请先描述具体问题）")
     lines = []
     for i, msg in enumerate(history, 1):
         role = "用户" if msg.get("role") == "user" else "助手"
