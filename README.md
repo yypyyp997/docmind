@@ -70,7 +70,8 @@ Copy-Item ENV_模板.env .env    # 填入 DASHSCOPE_API_KEY 等必填项
 # 3. 起容器（PG + Redis + api + Caddy）
 docker compose up -d --build
 
-# 4. 语料入库（docs/kb 208 文件；本地嵌入通道首次下载权重走国内镜像站）
+# 4. 语料入库（docs/kb 208 文件：FastAPI / Docker / LangChain / MCP / pgvector 技术文档
+#    + 企业内部规范与复盘样例，public/team/restricted 三档权限）
 $env:HF_ENDPOINT = "https://hf-mirror.com"
 .venv\Scripts\python.exe scripts\ingest_docs.py --yes
 
