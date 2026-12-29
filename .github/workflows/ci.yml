@@ -47,10 +47,10 @@ jobs:
       - name: 创建测试库（compose initdb 的 CI 等价物）
         run: PGPASSWORD=docmind123 psql -h localhost -p 15432 -U docmind -d docmind -c "CREATE DATABASE docmind_test;"
 
-      - name: 双库迁移建表
+      - name: 双库建表（init_tables 幂等，与本地同一建表路径——schema 真相源单一，避免与迁移文件漂移）
         run: |
-          python -m alembic upgrade head
-          ENV=test python -m alembic upgrade head
+          python -c "from storage.db import init_tables; init_tables()"
+          ENV=test python -c "from storage.db import init_tables; init_tables()"
 
       - name: 安装 ffmpeg（video 解析依赖，runner 镜像已不带）
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
