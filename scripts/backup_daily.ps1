@@ -1,4 +1,4 @@
-﻿# docmind 备份自动化包装（批次二十一，卡3）：由 Windows 任务计划每日调用。
+﻿# docmind 备份自动化包装：由 Windows 任务计划每日调用。
 # 职责链：调用 backup_db.py（内置"落盘即恢复"逐表对账，ADR-011 体系）→
 # 结果写日志与状态标记 → 失败时弹 Windows 系统原生通知（零外部依赖）。
 # 状态标记 logs\backup_last_status.txt 供人工/巡检一眼判断最近一次结果；

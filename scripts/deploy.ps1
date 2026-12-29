@@ -1,4 +1,4 @@
-﻿# docmind 部署脚本（批次二十一，卡4）：把当前提交构建成带 git 短哈希 tag 的镜像并切换运行。
+﻿# docmind 部署脚本：把当前提交构建成带 git 短哈希 tag 的镜像并切换运行。
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File D:\docmind\scripts\deploy.ps1
 # 流程：git 短哈希 -> docker build -> .env 写 API_IMAGE_TAG -> compose up -d api ->
 #       部署历史落 logs\deploy_history.txt（rollback.ps1 的"回上一版"靠它）。

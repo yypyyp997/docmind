@@ -1,4 +1,4 @@
-"""批次十八：段级耗时观测测试（ADR-014）。
+"""段级耗时观测测试（ADR-014）。
 
 覆盖四层（自下而上，mock 约定与 test_agent_graph 一致——不烧钱）：
 - utils.timing 单元：merge_timings 累积合并、segment 无采集时零副作用、
@@ -124,7 +124,7 @@ class TestGraphTimings:
         assert timings["retrieve_ms"] >= 0.0
 
     def test_stream_done_carries_timings(self):
-        """流式契约（批次十八）：done 事件带 timings（全图累计值）。"""
+        """流式契约：done 事件带 timings（全图累计值）。"""
         with patch("dashscope.MultiModalConversation.call") as mock_llm, \
              patch("retrieval.searcher.search_with_rerank") as mock_search:
             mock_search.return_value = CTX

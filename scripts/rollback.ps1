@@ -1,4 +1,4 @@
-﻿# docmind 回滚脚本（批次二十一，卡4）：把 api 切回某个已构建版本——镜像已在盘上，
+﻿# docmind 回滚脚本：把 api 切回某个已构建版本——镜像已在盘上，
 # 秒级完成，不重新构建。
 # 用法：
 #   回上一版 = powershell -NoProfile -ExecutionPolicy Bypass -File D:\docmind\scripts\rollback.ps1

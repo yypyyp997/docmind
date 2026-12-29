@@ -4,7 +4,7 @@
 
 ## 背景
 精排 = DashScope gte-rerank-v2（cross-encoder 架构的托管服务），是检索链路的
-外部单点。批次八盘点发现两个问题：
+外部单点。盘点发现两个问题：
 
 1. **降级静默**：`search_with_rerank` 的精排失败分支是裸 `except` —— 返回召回序、
    无日志无计数。对照同函数里全文通道降级有 `hybrid_degraded` 计数的先例，
@@ -102,7 +102,7 @@ gs-041（仲裁假阴）与 gs-069（合并挤金块）在本口径下修复：�
 
 **容器验证（stats 十键，docker compose up -d --build api）：** 十键齐全；
 5 连发 + 第 6 次 429：requests +7、rate_limited +1、cache_hits +4、
-**rerank_degraded +0**（容器内精排健康），其余键 +0。批次七遗留的
+**rerank_degraded +0**（容器内精排健康），其余键 +0。遗留的
 容器验一并完成。
 
 

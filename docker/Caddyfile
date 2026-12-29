@@ -1,4 +1,4 @@
-# docmind TLS（传输层安全）反向代理入口（批次二十一，网络边界）
+# docmind TLS（传输层安全）反向代理入口（网络边界）
 #
 # 本机/演示形态：tls internal = 自签证书，浏览器与 curl 需跳过校验（curl -k）。
 # 访问地址必须用主机名形式 https://localhost:8443——站点地址带主机名 Caddy

@@ -1,4 +1,4 @@
-"""批次八：本地 cross-encoder 精排（ADR-006）单测——全 mock，不需要装依赖。
+"""本地 cross-encoder 精排（ADR-006）单测——全 mock，不需要装依赖。
 
 真实推理链路（CrossEncoder 加载 + predict）不在单测覆盖内：依赖是可选依赖
 （torch + sentence-transformers），单测只锁定调用契约与降级语义；

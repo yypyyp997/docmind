@@ -1,12 +1,12 @@
-"""负载基准（批次十四，ADR-010）：本地压测 /api/search（纯基建）与 /api/ask（端到端采样）。
+"""负载基准（ADR-010）：本地压测 /api/search（纯基建）与 /api/ask（端到端采样）。
 
 用法（仓库根，venv python）：
     python scripts/bench_load.py --key <API_KEY> --mode search --levels 1,4,8,16,32,64 --n 64 --pg-sampling --probe --gap-seconds 10 --out auto
     python scripts/bench_load.py --key <API_KEY> --mode ask --levels 1,4,8,16,32,64 --n 64 --probe --gap-seconds 10 --out auto
-    --out 不带值 = 结果自动落盘 logs/bench_<mode>_<时间戳>.txt（批次十七：留档不再靠截图）
+    --out 不带值 = 结果自动落盘 logs/bench_<mode>_<时间戳>.txt（留档不再靠截图）
     --out 路径   = 落盘到指定路径
 
-限流注意（批次二十修订）：基准窗口先把限流放大——.env 注入 RATE_LIMIT_ASK_AUTH=1000 /
+限流注意（修订）：基准窗口先把限流放大——.env 注入 RATE_LIMIT_ASK_AUTH=1000 /
 RATE_LIMIT_SEARCH=1000 后 docker compose up -d --force-recreate api，否则高并发档全是 429，
 量的是限流器不是容量；窗口内档间 gap 10s 即可（给供应商喘息 + 熔断冷却），测完还原。
 熔断器保持开启压测：若在高档位开闸，那本身就是容量结论的一部分（供应商配额即硬顶），
@@ -18,7 +18,7 @@ RATE_LIMIT_SEARCH=1000 后 docker compose up -d --force-recreate api，否则高
   每问带唯一后缀避免命中响应缓存（缓存命中的延迟没有基准意义）；
 - --pg-sampling 后台每 0.5s 采样 pg_stat_activity 连接数——验证池真的封顶。
 
-批次二十（容量标定，ADR-016）：
+（容量标定，ADR-016）：
 - 吞吐列 req/s（每档总请求数 / 墙钟）——"吞吐拐点"直接可读：并发加大而吞吐不再涨
   的位置就是容量顶；
 - --n 均摊修正：旧实现 per=max(1,n//level) 在档位 > n 时超发请求（n=24、level=64
@@ -36,14 +36,14 @@ RATE_LIMIT_SEARCH=1000 后 docker compose up -d --force-recreate api，否则高
   服务端。v3 全程共享一个带连接池的 Client（keep-alive 连接复用），每请求开销
   降到毫秒级，能打出真实并发。
 
-批次二十四（并发长稳，ADR-020）v4 soak 扩展：
+（并发长稳，ADR-020）v4 soak 扩展：
 - --duration 秒数（>0 进入 soak 模式）：单档位跑到墙钟截止，每 --window 秒打一行
   窗口摘要（请求数 / p50 / p95 / 错误降级累计）——"多并发下稳定运行"的实证 =
   长跑全程延迟平稳、错误为零、资源曲线无单调爬坡；短压测只验"能不能扛"，
   soak 验"扛久了会不会漏"（内存泄漏 / 连接泄漏只有时间维度能暴露）；
 - --rps 目标速率（soak）：全局匀速发车（所有线程共享一张发车时刻表）——不限速的
   32 线程突发 ~50 req/s 会同时顶穿应用限流窗口与供应商配额，量出来的"错误"是
-  配置不是容量（批次二十四自检实录：60 秒 3005 发 → 2005 个 429 + 159 个 503）；
+  配置不是容量（自检实录：60 秒 3005 发 → 2005 个 429 + 159 个 503）；
   soak 的本意是让基建在稳态速率下长时间运行，速率应低于限流窗口与供应商顶；
 - 错误定性（自检实录教训二）：结论行打印错误类型分布——429 = 限流配置没生效
   或不够，503 = 供应商节流，其余看 docker logs——不再需要翻服务器日志判读；
@@ -54,7 +54,7 @@ RATE_LIMIT_SEARCH=1000 后 docker compose up -d --force-recreate api，否则高
 - 定数模式（不给 --duration）行为与 v3 完全一致——ADR-016 基线可复现。
 
 输出：每档并发的 p50 / p95 / max 延迟、错误率、降级数、吞吐 req/s；段级耗时
-p50/p95 汇总（批次十八：读响应体 timings 字段，端到端数字落到"检索/精排/生成
+p50/p95 汇总（读响应体 timings 字段，端到端数字落到"检索/精排/生成
 各占多少"；旧版服务无该字段时自动跳过，向后兼容）；PG 连接数基线与峰值；
 soak 模式另有窗口摘要序列与资源曲线判读。
 """
@@ -117,7 +117,7 @@ def _pctl(values, p):
 
 
 class _Pacer:
-    """全局匀速发车器（批次二十四）：所有线程共享一张发车时刻表。
+    """全局匀速发车器：所有线程共享一张发车时刻表。
 
     落后太多（故障积压/停顿）直接重置到当前时刻，不追发——soak 要的是稳态
     节奏不是补课。线程安全性靠一把锁：领票（拿到自己的发车时刻）与推进
@@ -166,13 +166,13 @@ def _worker(url, client, headers, path, make_payload, count, latencies, errors, 
                     errors.append(f"HTTP {resp.status_code}")
             else:
                 body = resp.json()
-                # 降级计数（批次二十）：开闸期/供应商限流的响应是 200 + status=degraded，
+                # 降级计数：开闸期/供应商限流的响应是 200 + status=degraded，
                 # 不进错误列——单独记，容量曲线才不会被"假零错误"糊住
                 if body.get("status") == "degraded":
                     err = True
                     with lock:
                         degraded.append(1)
-                # 段级耗时采集（批次十八）：响应体 timings 缺席（旧版服务）
+                # 段级耗时采集：响应体 timings 缺席（旧版服务）
                 # 时静默跳过——汇总行不打印，向后兼容
                 for seg_name, ms in (body.get("timings") or {}).items():
                     try:
@@ -194,7 +194,7 @@ def _worker(url, client, headers, path, make_payload, count, latencies, errors, 
 
 
 def _probe(url, client, headers):
-    """档间探针（批次二十）：/health/deep 的池指标与熔断快照压进基准档案。
+    """档间探针：/health/deep 的池指标与熔断快照压进基准档案。
 
     池 avail 掉底 / waiting > 0 = 池成为瓶颈；breaker 非 closed = 供应商配额
     或故障开闸——两者都是容量结论的直接证据。探针失败不影响基准本身。
@@ -243,7 +243,7 @@ def _pg_sampler(dsn, stop, samples, interval=0.5):
 
 
 def _resource_sampler(stop, interval, samples):
-    """资源曲线采样（批次二十四 soak）：api 容器 RSS / Redis 账面内存。
+    """资源曲线采样（soak）：api 容器 RSS / Redis 账面内存。
 
     PG 连接数由 --pg-sampling 的采样线程负责，两者互补。单次采样失败静默跳过
     （docker 偶发超时不值得中断长跑），曲线缺点不影响首尾/峰值判读。
@@ -278,7 +278,7 @@ def _resource_sampler(stop, interval, samples):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="docmind 负载基准（批次十四；批次二十容量标定；批次二十四 soak 长稳）")
+        description="docmind 负载基准（容量标定；四 soak 长稳）")
     ap.add_argument("--url", default="http://localhost:8001")
     ap.add_argument("--key", default="", help="API Key（生产形态必传）")
     ap.add_argument("--mode", choices=["search", "ask"], default="search")
@@ -296,7 +296,7 @@ def main():
     ap.add_argument("--pg-sampling", action="store_true", help="后台采样 PG 连接数")
     ap.add_argument("--pg-dsn", default="", help="PG 连接串（默认取 DATABASE_URL）")
     ap.add_argument("--probe", action="store_true",
-                    help="每档结束打一发 /health/deep（池指标 + 熔断快照，批次二十）")
+                    help="每档结束打一发 /health/deep（池指标 + 熔断快照）")
     ap.add_argument("--gap-seconds", type=int, default=0,
                     help="并发档位之间的间隔秒数（限流放大后的窗口内建议 10；限流未放大时用 62）")
     ap.add_argument("--out", nargs="?", const="auto", default=None,
@@ -332,7 +332,7 @@ def main():
             return {"query": args.question, "top_k": 3}
         return {"question": f"{args.question}（基准第{i}次）", "stream": False}
 
-    # 客户端 v3（批次二十）：全程共享一个带连接池的 Client（线程安全，keep-alive
+    # 客户端 v3：全程共享一个带连接池的 Client（线程安全，keep-alive
     # 连接复用）——v2 每请求新建 Client 的构建开销被 GIL 串行化，客户端自己成了
     # 瓶颈（教训详见模块 docstring）。连接上限按最高档位配，避免高档位连接排队。
     max_level = max(levels)
@@ -358,7 +358,7 @@ def main():
     print(f"基准: {path}  档位 {args.levels}  "
           + (f"soak {args.duration}s / 窗口 {args.window}s / 目标 {args.rps:.1f} req/s"
              if soak else f"每档 n={args.n}")
-          + "  基准脚本 v4（批次二十四；共享客户端沿用 v3）")
+          + "  基准脚本 v4（共享客户端沿用 v3）")
     print(f"{'并发':>4} {'总数':>4} {'p50ms':>8} {'p95ms':>8} {'maxms':>8} "
           f"{'错误':>6} {'降级':>4} {'req/s':>8}")
     for level in levels:
@@ -394,7 +394,7 @@ def main():
                               f"错误累计 {n_err}  降级累计 {n_deg}")
                     boundary += win
         else:
-            # n 均摊（批次二十修正）：把 n 拆到 level 个线程（余数前置）——
+            # n 均摊（修正）：把 n 拆到 level 个线程（余数前置）——
             # 档位 > n 时实际并发 = n（请求数就是并发上限），实发恒等于 n 不超发
             per, rem = divmod(args.n, level)
             counts = [per + (1 if i < rem else 0) for i in range(level)]
@@ -413,7 +413,7 @@ def main():
         print(f"{level:>4} {len(latencies):>4} {_pctl(latencies, 50):>8.0f} "
               f"{_pctl(latencies, 95):>8.0f} {max(latencies, default=0):>8.0f} "
               f"{err_n:>4}/{len(latencies)} {len(degraded):>4} {rps:>8.1f}")
-        # 段级汇总（批次十八）：按 p50 降序取前 6 段，p50/p95 两列——
+        # 段级汇总：按 p50 降序取前 6 段，p50/p95 两列——
         # 端到端延迟的主要归属直接可读（检索/精排/生成/向量化）
         if segments:
             ranked = sorted(
@@ -431,7 +431,7 @@ def main():
     client.close()
     if errors:
         dist = ", ".join(f"{k} ×{v}" for k, v in Counter(errors).most_common())
-        print(f"错误定性（批次二十四：分布直接可读，不用翻服务器日志）: {dist}")
+        print(f"错误定性（分布直接可读，不用翻服务器日志）: {dist}")
         print("判读: HTTP 429 = 限流窗口不够（查 .env 的 RATE_LIMIT_SEARCH 是否已 force-recreate 生效）；"
               "HTTP 503 = 供应商嵌入节流（降 --rps 或对照 ADR-016 外部顶）；其余看 docker logs")
     if samples:
@@ -444,7 +444,7 @@ def main():
         print("（实测如此，属统计视图可见性盲区，非服务异常）——直连侧的证据看")
         print("容器内 /proc/net/tcp 的 :5432 TIME_WAIT 累积与每档延迟增长即可。")
     if soak:
-        # 资源曲线判读（批次二十四）：泄漏看趋势不盯瞬间——首尾对比 + 是否单调爬坡
+        # 资源曲线判读：泄漏看趋势不盯瞬间——首尾对比 + 是否单调爬坡
         rs = [s for s in res_samples if s[1] is not None]
         if len(rs) >= 2:
             growth = rs[-1][1] - rs[0][1]

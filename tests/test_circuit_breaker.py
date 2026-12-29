@@ -1,4 +1,4 @@
-"""批次十九：LLM 供应商熔断测试（ADR-015）。
+"""LLM 供应商熔断测试（ADR-015）。
 
 三层覆盖（mock 约定与 test_agent_graph / test_resilience 一致——不烧钱）：
 - 熔断器单元：三态迁移（闭合→开启→半开→闭合/重开）、计数口径、kill switch、
@@ -219,7 +219,7 @@ class TestGraphBreakerIntegration:
         assert mock_llm.call_count == 0                        # 供应商零调用
 
     def test_deterministic_failure_does_not_trip_breaker(self, monkeypatch):
-        """确定性失败（认证/参数类）不计数——那是我们的 bug，不是供应商健康问题。"""
+        """确定性失败（认证/参数类）不计数——那是调用方的 bug，不是供应商健康问题。"""
         _threshold_1(monkeypatch)
         breaker = get_chat_breaker()
         with patch("dashscope.MultiModalConversation.call") as mock_llm, \

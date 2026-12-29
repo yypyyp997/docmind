@@ -4,12 +4,12 @@
 
 ## 背景
 
-1. 批次八代码审计时已发现、批次十一明确「另立批次」的相邻缺口：`storage/chat_store.py`
+1. 代码审计时已发现、明确「另行处理」的相邻缺口：`storage/chat_store.py`
    docstring 承诺「跨会话是隐私边界」，实现上 session_id 却是唯一凭证——
    get_recent / recall_messages / assemble_history 全部只按 session_id 过滤，无归属
    校验。拿到别人的 session_id（日志泄漏 / 网络抓包 / 前端误传）即可续他人会话：
    读到其历史问题（召回进提示词），还会把新问答写进该会话。
-2. 「生产系统应该有而没有的东西」清单第一项；批次十一多钥匙体系让「另一个调用方」
+2. 「生产系统应该有而没有的东西」清单第一项；多钥匙体系让「另一个调用方」
    真实存在——API_KEY_CLEARANCES 映射钥匙与主钥匙同权通过认证，任何有效钥匙都能
    续任何会话，隐私边界名存实亡。
 3. chat_messages 表只有消息行（session_id 列），无会话归属元数据——归属必须落新表。
@@ -48,7 +48,7 @@ c. Redis 存会话归属：引入 TTL，归属过期即拒绝服务——记忆�
 
 ## 验证记录（2026-12-10）
 
-1. ast 8/8 过；pytest 全量 **270 passed + 1 skipped**（批次十一基线 263+1 + 新增
+1. ast 8/8 过；pytest 全量 **270 passed + 1 skipped**（基线 263+1 + 新增
    7 用例：chat_store bind/get 2 例 + api TestSessionOwnership 5 例——owner 自续
    200、外钥匙续 404、无归属行 404、开关关回退 200、dev anon 续 anon 200）。
    测试库迁移先行（ENV=test alembic upgrade head）。

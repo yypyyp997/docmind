@@ -5,12 +5,12 @@
 ## 背景
 
 1. **口径盲区**：doc 级指标（结果 chunk 的 doc_name 落在金块集合内即命中）看不见
-   「文档对了但小节错了」——批次九定档实锤 gs-016/019 金文档在场、取到的却是错误
+   「文档对了但小节错了」——定档实锤 gs-016/019 金文档在场、取到的却是错误
    小节，doc recall@3 照样 1.00。质量被高估的失败形态恰恰是企业 RAG 最常见的
    （长文档、多小节、答案只占其中一段）。
 2. **面试叙事缺口**：RAG 评估粒度（doc vs chunk/section）是检索评估设计的常识
    考点；只有 doc 级一把尺子，说不清「为什么召回指标高、回答还是不对」。
-3. 顺带用探针裁决批次十候选之二「同文档定向补救」是否值得做——证据先行，再动手。
+3. 顺带用探针裁决候选之二「同文档定向补救」是否值得做——证据先行，再动手。
 
 ## 探针证据（决策依据）
 
@@ -42,7 +42,7 @@ c. section_hints 标注 + 评估线内双口径 + 校验闸门（本 ADR）
 2. **双口径指标并存**：`section_hit_at_k` / `section_mrr` 纯函数放 golden_eval
    顶层（标准库依赖，测试不触发 .env/DB/API）；golden_eval 与 agentic_eval 同时
    接入，逐例与汇总都出 section 指标；逐例存档新增 heading_paths（与 ranked_docs
-   对位，复盘不再缺证据）。doc 级分数继续作为跨批次可比主线，section 级反映真实
+   对位，复盘不再缺证据）。doc 级分数继续作为跨版本可比主线，section 级反映真实
    质量，两套并存互不替代。
 3. **validate_golden 升级为小节标注闸门**：hints 文档必须在金块集合内（硬伤）；
    非空 key 必须在该文档至少一个 chunk 的 heading_path 中命中（硬伤——防手误、
@@ -54,11 +54,11 @@ c. section_hints 标注 + 评估线内双口径 + 校验闸门（本 ADR）
 
 ## 验证记录（2026-12-09）
 
-1. ast 4/4 过；pytest 全量 **233 passed + 1 skipped**（批次九基线 223+1 + 新增
+1. ast 4/4 过；pytest 全量 **233 passed + 1 skipped**（基线 223+1 + 新增
    10 个 section 纯函数用例；一处测试夹具初稿 key 非真实子串，修正后全绿）。
-2. validate_golden：硬伤 0，弱标注 4（均为批次九前既有关键词弱标注，与本次无关）；
+2. validate_golden：硬伤 0，弱标注 4（均为前既有关键词弱标注，与本次无关）；
    114 条 hint 全部在库内核验命中。
-3. **只动考卷不动链路对照**：golden rerank 62 条与批次九 golden 存档逐例
+3. **只动考卷不动链路对照**：golden rerank 62 条与 golden 历史存档逐例
    ranked_docs 及 recall@3/5/10、mrr、hit@3 全部零差异；总体 0.871/0.822/0.952
    完整复现。
 4. **双口径基线**（evaluation/results/golden_after_b10_20261209-102122.jsonl）：

@@ -1,9 +1,9 @@
-"""响应缓存契约测试（批次四）：命中/未命中、键语义（问题+库版本+历史指纹）、
+"""响应缓存契约测试：命中/未命中、键语义（问题+库版本+历史指纹）、
 入库失效、TTL、kill switch、降级、SSE 重放、命中后会话照常持久化。
 
 缓存默认被 conftest 关闭（防跨测试污染）——本模块用 autouse 夹具显式打开，
 并在前后清空 resp:* 键。检索/嵌入/LLM 全 mock（零成本）。
-批次七：带历史的 ask 多一次浓缩调用、检空多一次补救重检（两用例断言同步）；
+带历史的 ask 多一次浓缩调用、检空多一次补救重检（两用例断言同步）；
 缓存键语义不变——键用问题原话 + 历史指纹，不用浓缩后的检索式。
 """
 import json
@@ -23,7 +23,7 @@ CTX = [{"heading_path": "依赖注入", "content": "FastAPI 依赖注入系统",
 
 
 def _mm(text, usage=None):
-    """多模态端点响应替身（批次七端点迁移）：choices[0].message.content = [{'text': ...}]。"""
+    """多模态端点响应替身（端点迁移）：choices[0].message.content = [{'text': ...}]。"""
     return MagicMock(status_code=200,
                      output=MagicMock(choices=[MagicMock(
                          message=MagicMock(content=[{"text": text}]))]),
@@ -106,7 +106,7 @@ class TestJsonCache:
     def test_history_changes_the_key(self):
         """历史进指纹：同问题、带会话历史 → 键不同 → 未命中（多轮正确性）
 
-        批次七：带历史的 ask = 浓缩 + 生成两次 LLM 调用（契约变化，计数同步）；
+        带历史的 ask = 浓缩 + 生成两次 LLM 调用（契约变化，计数同步）；
         缓存键仍用问题原话——浓缩只改检索式，不改键。
         """
         r1, _ = _ask("多轮键测试问题", mock_answer="无历史答案")
@@ -146,7 +146,7 @@ class TestJsonCache:
     def test_empty_retrieval_answer_not_cached(self):
         """检空直通话术不进缓存（没有 LLM 成本，缓存无收益）：第二次照常检索
 
-        批次七：检空触发一次补救改写（grade 判弱 → rewrite → 重检索一轮），
+        检空触发一次补救改写（grade 判弱 → rewrite → 重检索一轮），
         dashscope 补 mock 保持零成本契约（原版漏 mock，曾真实调用 API 被限流）；
         检空以终态计 → 第二次检索 2 次（初检 + 补救）。
         """
@@ -164,7 +164,7 @@ class TestJsonCache:
             m_search.return_value = []                    # 两发都检空——漏了这行 MagicMock 会进响应序列化
             m_llm.return_value = _mm("检空不缓存问题")
             r2 = client.post("/api/ask", json={"question": "检空不缓存问题"})
-            assert m_search.call_count == 2               # 批次七：初检 + 补救重检（终态口径）
+            assert m_search.call_count == 2               # 初检 + 补救重检（终态口径）
             assert m_llm.call_count == 1                  # 只有改写调用，生成零调用
         assert r1.json()["answer"] == "知识库中没有相关内容。"
         assert r2.json()["answer"] == "知识库中没有相关内容。"
@@ -191,7 +191,7 @@ class TestVersionInvalidation:
                             lambda texts: [[0.1] * 1024 for _ in texts])
         from chunking.splitter import Chunk
         from storage.document_store import delete_document, save_document
-        doc = "批次四缓存失效测试文档"
+        doc = "缓存失效测试文档"
         before = cache.get_kb_version()
         save_document(doc, [Chunk(content="内容", doc_name=doc, page=1,
                                   heading_path="h", chunk_index=0)])

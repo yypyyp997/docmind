@@ -4,8 +4,8 @@
 
 ## 背景
 
-1. **注释与实现脱节**（批次十代码审计发现）：`scripts/ingest_docs.py` 设计要点写着
-   「批次八 ACL 按该前缀鉴权」，但全仓 grep 无任何 ACL 实现——语料按 public/team/
+1. **注释与实现脱节**（代码审计发现）：`scripts/ingest_docs.py` 设计要点写着
+   「ACL 按该前缀鉴权」，但全仓 grep 无任何 ACL 实现——语料按 public/team/
    restricted 三目录分组入库，检索层却从未按调用方收窄：认证 = 单 API_KEY 等值，
    通过即全量可见（含 restricted/ 两篇敏感文档：事故复盘、审批单；考卷 7 题答案
    正来自 restricted）；API_KEY 未配置时匿名 = 全量；响应缓存键不含调用方维度。
@@ -58,17 +58,17 @@ c. PostgreSQL 行级安全（RLS）：按连接角色隔离——隔离最彻底
 
 ## 验证记录（2026-12-09）
 
-1. ast 13/13 过；pytest 全量 **263 passed + 1 skipped**（批次十基线 233+1 + 新增
+1. ast 13/13 过；pytest 全量 **263 passed + 1 skipped**（基线 233+1 + 新增
    30 用例全绿）。
 2. 设计修正一处（测试驱动）：初稿 restricted 档映射为三元白名单，主钥匙因此
    看不到无前缀文档（api_ingest 以 path.name 入库的文档）——违背向后兼容承诺；
-   改为 restricted 满档 → None（不过滤），MCP 与主钥匙行为与批次十完全一致
+   改为 restricted 满档 → None（不过滤），MCP 与主钥匙行为与完全一致
    （test_mcp_server 全绿为证）。
-3. 对照对账（批次十一评估，存档 golden_after_b11/agentic_after_b11）：检索层五项
+3. 对照对账（评估，存档 golden_after_b11/agentic_after_b11）：检索层五项
    硬指标逐项复现（recall@3 0.871、hit@3 0.9516、section_hit@3 0.6452、
    section_mrr 0.5467、recall@5/10 不变），62 例中 60 例逐例一致，2 例为排序
    微动噪声（gs-025 第 4/5 名相邻换位，MRR -0.0008；gs-053 十名文档全同、
-   仅块级标题路径顺序变化，指标零影响）——None 路径 SQL 与批次十逐字相同，
+   仅块级标题路径顺序变化，指标零影响）——None 路径 SQL 与逐字相同，
    微动归因服务端打分/排序抖动，与 ACL 无关；端到端 recall@3 0.8542 精确
    一致，其余指标变化归因浓缩措辞采样抖动（24/72 例措辞变化，双侧翻转净
    微正：gs-053 翻好、gs-061 翻坏、gs-015 faithful 翻回，weak 11→8，仲裁

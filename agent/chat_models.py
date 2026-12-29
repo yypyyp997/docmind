@@ -1,11 +1,11 @@
-"""聊天模型供应商层（批次二十五，ADR-020）：统一接口 + 分别实现 + 工厂。
+"""聊天模型供应商层（ADR-020）：统一接口 + 分别实现 + 工厂。
 
 三层结构（策略模式 + 简单工厂）：
 - 统一接口 = LangChain 的 BaseChatModel（抽象基类）：invoke / bind / 流式回调
   是接口契约的全部——graph 的 messages 流式模式只认这条 callback 链，
   所以接口天然成立，不需要另造抽象类。
 - 分别实现：
-    _QwenChatModel   cloud 实现——直调 DashScope 多模态端点（批次七形态）
+    _QwenChatModel   cloud 实现——直调 DashScope 多模态端点（形态）
     _LocalChatModel  local 实现——直调 Ollama 的 OpenAI 兼容端点（SSE over HTTP）
   两条实现共用同一套可靠性语义：同一熔断闸（get_chat_breaker）、同一瞬时故障
   分类器（is_transient_failure）、同一重试口径（_generate 重试 / _stream 不重试）、
@@ -68,30 +68,30 @@ class _QwenChatModel(BaseChatModel):
     """cloud 实现：qwen 的 LangChain ChatModel 封装，直调 dashscope（阻塞 + 流式）。
 
     不引第三方集成包：依赖面最小。
-    批次七（端点迁移）：现役 qwen 3.6/3.7/3.8 代全部只支持 multimodal-generation
+    （端点迁移）：现役 qwen 3.6/3.7/3.8 代全部只支持 multimodal-generation
     端点（文本 Generation 端点报 InvalidParameter url error，探针实测），调用形态
     随之切换；实例可按用途取不同模型：生成用主力（settings.QA_MODEL），查询理解用
     轻模型（settings.REWRITE_MODEL）——成本分层，轻任务不烧主力模型的单价。
 
-    可靠性（批次一）：非流式 _generate 做有限重试（瞬时故障指数退避）；
+    可靠性：非流式 _generate 做有限重试（瞬时故障指数退避）；
     流式 _stream 不重试。注意重试只放在 _generate 方法内是刻意的：
     SSE 形态下 BaseChatModel.invoke 会经 _should_stream 路由到 _stream，
     天然绕开重试——JSON 形态才走 _generate，两种形态的重试语义就此分流。
 
-    熔断（批次十九）：两种形态都过闸——allow() 前置（开启期 CircuitOpenError
+    熔断：两种形态都过闸——allow() 前置（开启期 CircuitOpenError
     秒级拒绝）、瞬时失败按尝试计数、成功清零/闭合。计数口径与快败语义见
     utils.circuit_breaker 模块契约；确定性失败不计数（供应商健康问题才计）。
 
-    用量（批次二）：两种形态都把 dashscope usage 归一化后挂到消息的
+    用量：两种形态都把 dashscope usage 归一化后挂到消息的
     usage_metadata 上（非流式挂 AIMessage，流式挂末帧 AIMessageChunk）。
 
-    采样（批次九）：temperature 可选字段——判定类调用（仲裁）构造时锁 0，
+    采样：temperature 可选字段——判定类调用（仲裁）构造时锁 0，
     经 _payload 透传端点；None = 不携带该参数，端点默认（生成类不动）。
     """
 
     model_name: str = ""             # 构造时必传；make_llm 统一解析 settings 默认
     api_key: str = ""
-    temperature: float | None = None  # 判定类调用锁 0（批次九）；None = 端点默认（生成类不动）
+    temperature: float | None = None  # 判定类调用锁 0；None = 端点默认（生成类不动）
 
     @property
     def _llm_type(self) -> str:
@@ -106,7 +106,7 @@ class _QwenChatModel(BaseChatModel):
 
         enable_thinking=False：3.7/3.8 代默认开思考（实测轻问题多烧 ~25 倍输出
         token、首 token 延迟数秒），RAG 问答与查询理解都不需要——显式关闭
-        （3.7-plus 官方文档称限制思考开，多模态端点实测可关，批次七探针）。
+        （3.7-plus 官方文档称限制思考开，多模态端点实测可关，探针）。
         """
         payload = dict(
             model=self.model_name,
@@ -116,7 +116,7 @@ class _QwenChatModel(BaseChatModel):
             enable_thinking=False,
         )
         if self.temperature is not None:
-            # 判定类锁温透传（批次九）：只在显式设置时携带，生成类载荷保持原样
+            # 判定类锁温透传：只在显式设置时携带，生成类载荷保持原样
             payload["temperature"] = self.temperature
         if stream:
             payload.update(stream=True, incremental_output=True)
@@ -137,7 +137,7 @@ class _QwenChatModel(BaseChatModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
         """阻塞生成：调用 + 状态码校验一起作为重试单元（瞬时故障有限重试）。
 
-        熔断接线（批次十九）：allow() 在重试循环之外——开启期的拒绝不进
+        熔断接线：allow() 在重试循环之外——开启期的拒绝不进
         重试、不计失败（熔断器自己抛的信号不是供应商反馈）；重试期间每次
         瞬时失败经 on_retry 计数，打满后的最后一次在 except 补计
         （on_retry 只覆盖非末次尝试——两种路径合起来恰好每次失败计 1）。
@@ -170,12 +170,12 @@ class _QwenChatModel(BaseChatModel):
     def _stream(self, messages, stop=None, run_manager=None, **kwargs):
         """流式生成：逐段产出，不重试（断流重发 = 客户端收到重复 token）。
 
-        熔断接线（批次十九）：allow() 前置——开启期 ask_stream 收到 error
+        熔断接线：allow() 前置——开启期 ask_stream 收到 error
         事件（秒级），不烧供应商；整流完整消费才算成功（中途断流按瞬时
         失败计数）。客户端主动断开（GeneratorExit）不算——那是调用方行为
         不是供应商健康问题（GeneratorExit 是 BaseException，except 不接）。
 
-        usage 记账（批次七端点迁移后修订）：多模态流式每帧都带累计 usage，
+        usage 记账（端点迁移后修订）：多模态流式每帧都带累计 usage，
         而 LangChain 聚合 chunk 时 usage_metadata 逐帧相加（实测）——只在收尾帧
         （finish_reason 非 null）挂账，聚合结果即真实总用量。
         """
@@ -191,7 +191,7 @@ class _QwenChatModel(BaseChatModel):
                 delta = self._resp_text(resp)
                 # 多模态流式每帧都带累计 usage（旧 Generation 仅末帧带）——LangChain
                 # 聚合 chunk 时 usage_metadata 逐帧相加（实测），中间帧挂账会把账本
-                # 加成天价。只在收尾帧（finish_reason 非 null）挂账，对齐批次二
+                # 加成天价。只在收尾帧（finish_reason 非 null）挂账，对齐
                 # 「usage 挂末帧」的记账契约。
                 finish = getattr(resp.output.choices[0], "finish_reason", None)
                 usage_md = (_usage_metadata(resp.usage)
@@ -233,7 +233,7 @@ class _LocalChatModel(BaseChatModel):
 
     model_name: str = ""             # Ollama 模型名（settings.LLM_LOCAL_MODEL，工厂统一注入）
     base_url: str = ""               # OpenAI 兼容基址（settings.LLM_BASE_URL）
-    temperature: float | None = None  # 语义同云实现：判定类锁 0（批次九），生成类不传
+    temperature: float | None = None  # 语义同云实现：判定类锁 0，生成类不传
 
     @property
     def _llm_type(self) -> str:
@@ -397,7 +397,7 @@ def make_llm(model_name: str | None = None,
     :param model_name: cloud 档不传 → 主力（settings.QA_MODEL）；浓缩/改写显式传
         REWRITE_MODEL——成本分层，模型名一律走配置（qwen-turbo 下线事故后不再
         写死）。local 档此参数被忽略（单模型合并，见模块 docstring）。
-    :param temperature: 判定类调用（仲裁）传 0 锁采样（批次九）；生成类不传
+    :param temperature: 判定类调用（仲裁）传 0 锁采样；生成类不传
         （端点默认）。
     :return: 统一接口 BaseChatModel 的实例——调用方不知道具体供应商。
     """

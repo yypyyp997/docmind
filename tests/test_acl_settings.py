@@ -1,10 +1,10 @@
-"""批次十一 ACL：档位枚举与分组白名单纯函数 + 钥匙档位映射校验器（config/settings.py）。
+"""一 ACL：档位枚举与分组白名单纯函数 + 钥匙档位映射校验器（config/settings.py）。
 
 不连库、不调外部服务：groups_for_clearance 是纯函数；Settings 校验器
 直接以 kwargs 构造实例验证。_env_file=None 脱离 .env 文件，monkeypatch
 摘掉 API_KEY_CLEARANCES 环境变量——pytest 收集阶段其他测试模块的
 load_dotenv() 会把 .env 灌进进程环境，而环境变量优先级高于一切源。
-（两道都要拆，才算与本地环境真正解耦——批次十二修正）
+（两道都要拆，才算与本地环境真正解耦——修正）
 """
 import sys
 from pathlib import Path

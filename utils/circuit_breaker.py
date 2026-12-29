@@ -1,6 +1,6 @@
-"""LLM 供应商熔断器（批次十九，ADR-015）：连续瞬时失败后快败，冷却后半开探测。
+"""LLM 供应商熔断器（ADR-015）：连续瞬时失败后快败，冷却后半开探测。
 
-为什么要有这一层（批次十八实测：LLM 段占 ask 端到端 67-75%）：供应商故障期，
+为什么要有这一层（实测：LLM 段占 ask 端到端 67-75%）：供应商故障期，
 现状是每个请求独立走完重试（RETRY_ATTEMPTS × LLM_TIMEOUT_SECONDS，最长
 2×60s），延迟爆炸、线程池被拖住、供应商被持续敲打。熔断器把"供应商不可用"
 从每请求独立发现变成全进程共享的三态状态机：
@@ -14,14 +14,14 @@
   全部经此收口，一处接线全覆盖；JSON 与流式两种形态都过闸
 - 失败计数 = 瞬时失败按尝试计（is_transient_failure 判 True 的每次失败计 1；
   一次打满 RETRY_ATTEMPTS=2 的失败调用计 2，阈值 5 ≈ 连续 2-3 个失败调用触发）；
-  确定性失败（认证/参数类）不计——那是我们的 bug，不是供应商健康问题；
+  确定性失败（认证/参数类）不计——那是调用方的 bug，不是供应商健康问题；
   任一次成功：CLOSED 下清零计数，HALF_OPEN 下闭合熔断
 - 快败行为（显式降级，秒级返回）：JSON 形态 → 节点既有降级契约转 llm_error →
   status=degraded 带检索结果；SSE → error 事件。调用方无需新增处理分支
 - 观测面：开启/拒绝两个 stats 计数（事实产生层自报，对标精排降级先例）+
   snapshot() 进 /api/health/deep + 日志事件 circuit_opened / circuit_rejected /
   circuit_half_open / circuit_recovered
-- kill switch：LLM_BREAKER_ENABLED=False → allow/record 全部直通（批次十八前行为）
+- kill switch：LLM_BREAKER_ENABLED=False → allow/record 全部直通（前行为）
 - 单进程内存态：api 容器重启即复位；半开期并发探测都放行（任一失败即重开）——
   多副本部署本就如此，单进程不值得为此加单探测闸
 - 嵌入（TextEmbedding）与精排（gte-rerank）不进本熔断器：嵌入单次调用天然快败

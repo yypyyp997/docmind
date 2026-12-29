@@ -1,7 +1,7 @@
 """searcher 单测：依赖真实 PG + 真实 embedding（消耗少量额度）。
 
 前置：先跑 scripts/smoke_vector.py 造出「向量冒烟.md」的 3 个 Chunk。
-批次十一 ACL：自灌 public/restricted 各一篇，验证 allowed_groups 白名单过滤
+一 ACL：自灌 public/restricted 各一篇，验证 allowed_groups 白名单过滤
 （SQL 层分组前缀收窄；无前缀文档在过滤态不可见——fail-safe 语义）。
 """
 import sys
@@ -32,7 +32,7 @@ def _seed_test_data():
               heading_path="营养饮食", chunk_index=0),
     ]
     save_document("向量冒烟.md", chunks)
-    # 批次十一 ACL 夹具：分组前缀文档各一篇（查询词同源，保证同一查询两边都召回）
+    # 一 ACL 夹具：分组前缀文档各一篇（查询词同源，保证同一查询两边都召回）
     save_document("public/ACL测试-公开.md", [
         Chunk(content="权限测试公开资料\n备份数据保留七天", doc_name="public/ACL测试-公开.md",
               page=1, heading_path="权限测试公开资料", chunk_index=0),
@@ -77,7 +77,7 @@ def test_query_vector_reuse_equivalent():
     assert [r["content"] for r in by_vector] == [r["content"] for r in by_text]
 
 
-# ---------- 批次十一 ACL：allowed_groups 白名单过滤 ----------
+# ---------- 一 ACL：allowed_groups 白名单过滤 ----------
 
 def test_acl_no_filter_returns_both_groups():
     """对照组：不传 allowed_groups（None）→ 两个分组的文档都可见（现行为）"""

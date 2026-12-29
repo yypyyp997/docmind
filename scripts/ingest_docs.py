@@ -9,7 +9,7 @@
 设计要点：
     1. doc_name = 相对 docs/kb 的 POSIX 路径（如 team/mcp-en/mcp-intro.md），全局结构化唯一。
        旧实现 doc_name 跟随传入目录（相对 base），同一文件换目录即换名、跨域同名互相覆盖——已废弃。
-    2. 分组 = doc_name 首段（public/team/restricted）；批次十一 ACL 按该前缀鉴权
+    2. 分组 = doc_name 首段（public/team/restricted）；一 ACL 按该前缀鉴权
        （ADR-008：检索层 SQL 白名单收窄，api 层档位→分组映射）。
        不在分组目录下的语料文件一律跳过并列出，不静默入库。
     3. 全量重建以磁盘为唯一事实源：清空 documents/chunks 后重建，顺带清掉历史漂移行
@@ -85,7 +85,7 @@ def ingest_one(path: Path, doc_name: str) -> tuple[str, int]:
 
 
 def ingest_batch(files: list[Path]) -> tuple[int, int, int, list[str]]:
-    """批量入库，逐条打印；单文件失败不阻断批次。返回 (ok, skip, fail, 失败清单)。"""
+    """批量入库，逐条打印；单文件失败不阻断整批。返回 (ok, skip, fail, 失败清单)。"""
     ok = skip = fail = 0
     failures: list[str] = []
     total = len(files)

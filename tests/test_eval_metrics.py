@@ -1,4 +1,4 @@
-"""批次五：评估指标纯函数测试（尺子的尺子）。
+"""评估指标纯函数测试（尺子的尺子）。
 
 golden_eval 顶层仅标准库依赖，本文件不触发 .env / 数据库 / 外部 API。
 """
@@ -101,7 +101,7 @@ def test_hit_missing_fields_tolerated():
     assert keyword_hit_at_k([{"doc_name": "d.md"}], ["x"], 1) is False
 
 
-# ---------- section_hit_at_k / section_mrr（批次十，ADR-007）----------
+# ---------- section_hit_at_k / section_mrr（ADR-007）----------
 
 SEC_HINTS = [{"doc": "a/x.md", "key": "创建依赖项"}]
 SEC_RS = [

@@ -1,4 +1,4 @@
-"""慢查询监控面（批次十六，ADR-012）：pg_stat_statements 聚合账本 + 人话判读报告。
+"""慢查询监控面（ADR-012）：pg_stat_statements 聚合账本 + 人话判读报告。
 
 为什么两张观测面互补（账本 + 日志）：
 - log_min_duration_statement=500ms（compose 装配）是事件流：每次慢语句发生都留现场，
@@ -20,7 +20,7 @@
     python scripts/slow_queries.py --min-ms 50     # 只看平均耗时 ≥50ms 的语句
     python scripts/slow_queries.py --reset         # 清零统计（开始新测量窗口，如基准前）
     python scripts/slow_queries.py --out           # 报告落盘 logs/slow_queries_<时间戳>.txt
-                                                   # （批次十七：留档要趁窗口活着——
+                                                   # （留档要趁窗口活着——
                                                    #  pg_stat_statements 重启即清零）
 """
 import argparse

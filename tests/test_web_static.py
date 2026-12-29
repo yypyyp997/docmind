@@ -1,4 +1,4 @@
-"""批次二十六：演示前端挂载（/app）与 /health 档位键（ADR-020 可视化）。"""
+"""演示前端挂载（/app）与 /health 档位键（ADR-020 可视化）。"""
 from fastapi.testclient import TestClient
 
 from api.main import app

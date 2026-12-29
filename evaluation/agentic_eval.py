@@ -1,21 +1,21 @@
-"""端到端评估 harness（批次七）：真实链路 ask() + 忠实度 judge 的融合报告。
+"""端到端评估 harness：真实链路 ask() + 忠实度 judge 的融合报告。
 
-回答批次五的承诺：检索层有 golden_eval（固定查询、检索层口径），但「检索命中 +
+回答的承诺：检索层有 golden_eval（固定查询、检索层口径），但「检索命中 +
 生成忠实度」两腿健康度此前没有尺子——本 harness 走真实链路：
-ask() 全图执行（批次七起查询理解——浓缩/改写——在评估口径内；批次八起两级
+ask() 全图执行（起查询理解——浓缩/改写——在评估口径内；起两级
 grade 仲裁也在口径内）
 → 检索命中：doc 级 recall / MRR（复用 golden_eval 指标纯函数，口径同源）
 → 忠实度：judge_faithfulness（002 三态 judge；None = 评估失败，不污染判定）
 → 两腿健康 = recall@3 == 1.0 且 faithful is True
 
 多轮用例（difficulty=coreference，golden_set.jsonl 可选 history 字段）：带 history
-跑真实链路，测「浓缩后检索」的端到端效果——批次七 before/after 的主看点。
+跑真实链路，测「浓缩后检索」的端到端效果——before/after 对照的主看点。
 
-批次八（可观测补齐，ADR-005）：逐例存档新增 rerank_scores（与 ranked_docs 对位）
-与 grade_basis（判定依据）——批次七诊断时因存档没有分数被迫离线重跑 72 条精排；
+（可观测补齐，ADR-005）：逐例存档新增 rerank_scores（与 ranked_docs 对位）
+与 grade_basis（判定依据）——诊断时因存档没有分数被迫离线重跑 72 条精排；
 汇总新增 grade 决策分布，触发率/仲裁量的复盘不再靠手写脚本。
 
-批次十（ADR-007）：逐例存档新增 heading_paths（与 ranked_docs 对位）与
+（ADR-007）：逐例存档新增 heading_paths（与 ranked_docs 对位）与
 section_hit@3 / section_mrr（小节级双口径，标注来自 golden_set.section_hints）——
 「文档对了但小节错了」不再隐形；doc 级口径不变，历史可比。
 
@@ -61,10 +61,10 @@ def run_case(case: dict, judge: bool) -> dict:
         "search_query": result.get("search_query", ""),   # 改写前后的对比证据
         "rewrites": result.get("rewrites", 0),
         "weak_retrieval": bool(result.get("weak_retrieval")),
-        "grade_basis": result.get("grade_basis", ""),     # 判定依据（批次八）
+        "grade_basis": result.get("grade_basis", ""),     # 判定依据
         "ranked_docs": [r.get("doc_name") for r in contexts],
-        "rerank_scores": [r.get("rerank_score") for r in contexts],  # 与 ranked_docs 对位（批次八）
-        "heading_paths": [r.get("heading_path") for r in contexts],  # 与 ranked_docs 对位（批次十）
+        "rerank_scores": [r.get("rerank_score") for r in contexts],  # 与 ranked_docs 对位
+        "heading_paths": [r.get("heading_path") for r in contexts],  # 与 ranked_docs 对位
         "section_hit@3": section_hit_at_k(contexts, case.get("section_hints"), 3),
         "section_mrr": section_mrr(contexts, case.get("section_hints")),
         "first_relevant_rank": next(
@@ -96,7 +96,7 @@ def _avg(rows: list[dict], key: str) -> float:
 
 def _slice_avg(sub: list[dict]) -> dict:
     """切片汇总：检索腿（recall/MRR）+ 忠实腿（三态判定）+ 两腿健康率 + 补救动作量
-    + grade 决策分布（批次八）。"""
+    + grade 决策分布。"""
     judged = [r for r in sub if r.get("faithful") is not None]
     healthy = sum(1 for r in sub
                   if r.get("recall@3") == 1.0 and r.get("faithful") is True)
@@ -158,7 +158,7 @@ def save_archive(rows: list[dict], summaries: dict, tag: str) -> Path:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="端到端融合报告 harness（批次七）")
+    parser = argparse.ArgumentParser(description="端到端融合报告 harness")
     parser.add_argument("--limit", type=int, default=None, help="只跑前 N 条（试跑）")
     parser.add_argument("--tag", default="run", help="存档文件名标签")
     parser.add_argument("--no-save", action="store_true", help="不写存档（试跑用）")

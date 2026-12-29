@@ -5,10 +5,10 @@
 - 弱标注：部分判定关键词在该文档中缺失（判定按"任一关键词命中"计，弱标注可用但应修正）
 - docx/pdf 走真实解析链路取文本（与检索命中的 content 同源，标注验证不失真）
 
-批次七：DIFFS 增补 coreference（多轮指代追问，端到端口径 agentic_eval 的切片；
+DIFFS 增补 coreference（多轮指代追问，端到端口径 agentic_eval 的切片；
 检索层 golden_eval 跳过带 history 的用例，62 条基线保持可比）。
 
-批次十：section_hints 小节级标注核验（ADR-007）——hints 文档必须在金块集合内
+section_hints 小节级标注核验（ADR-007）——hints 文档必须在金块集合内
 （硬伤）；非空 key 必须在该文档至少一个 chunk 的 heading_path 中命中（硬伤，防
 手误与语料改版后标注失效）；金块文档缺 hint 为弱标注。key 核验走数据库（与检索
 命中同源），不可达时降级为告警跳过，不阻塞其余检查。
@@ -30,7 +30,7 @@ GOLDEN_PATH = ROOT / "evaluation" / "golden_set.jsonl"
 
 DOMAINS = {"internal", "fastapi", "langchain", "mcp", "docker", "pgvector"}
 LANGS = {"cn", "en"}
-DIFFS = {"literal", "synonym", "cross", "coreference"}  # coreference：多轮指代追问（批次七）
+DIFFS = {"literal", "synonym", "cross", "coreference"}  # coreference：多轮指代追问
 REQUIRED_FIELDS = ("id", "query", "relevant_doc_names", "keywords", "domain", "lang_target", "difficulty")
 
 
@@ -45,7 +45,7 @@ def doc_text(path: Path) -> str:
 
 
 def kb_headings() -> dict[str, set[str]]:
-    """按文档名取全部 chunk 的 heading_path（与检索命中同源，批次十）。
+    """按文档名取全部 chunk 的 heading_path（与检索命中同源）。
 
     数据库不可达/驱动缺失时返回空表——小节 key 核验降级为告警跳过，不阻塞其余检查。
     """
@@ -108,7 +108,7 @@ def main() -> int:
             elif miss_kws:
                 problems.append(("弱标注", f"{cid}: {dn} 缺关键词 {miss_kws}（命中 {hit_kws}）"))
 
-        # 批次十：小节级标注核验
+        # 小节级标注核验
         hints = c.get("section_hints") or []
         missing_hint_docs = set(c.get("relevant_doc_names", [])) - {h.get("doc") for h in hints}
         if missing_hint_docs:

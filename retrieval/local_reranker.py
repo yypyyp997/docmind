@@ -1,4 +1,4 @@
-"""本地 cross-encoder 精排（批次八，ADR-006）：DashScope 精排服务的降级与离线引擎。
+"""本地 cross-encoder 精排（ADR-006）：DashScope 精排服务的降级与离线引擎。
 
 为什么存在：精排是检索链路的外部 API 单点（gte-rerank-v2，cross-encoder 架构的
 托管服务）——挂了此前只能静默降级召回序。本模块用本地 cross-encoder（BGE
@@ -6,7 +6,7 @@ reranker 系，与 gte-rerank 同族的逐对编码架构）提供两条路径�
 - RERANK_ENGINE=auto：API 失败 → 本地兜底（降级不降额）
 - RERANK_ENGINE=local：全量本地（离线环境 / 与 API 精排做同尺子对比评估）
 默认 api——本地依赖是可选依赖（torch + sentence-transformers，GB 级模型权重），
-未安装时 auto 的兜底再降级为召回序，检索绝不因精排挂而失败（批次五前契约）。
+未安装时 auto 的兜底再降级为召回序，检索绝不因精排挂而失败（前契约）。
 
 依赖边界：lazy import——不装依赖的机器导入本模块不报错，调用到才报带安装指引的
 错误；进程内单例（CrossEncoder 加载 GB 级权重，只允许一次）。

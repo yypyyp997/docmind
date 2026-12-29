@@ -5,7 +5,7 @@
   commit 一次生效——要么全入库，要么全回滚，不存在半截文档
 - 用 database-level 真事务实现 v1「工程原子」想要的效果
 
-并发语义（批次三）：同文档并发提交不炸、不重、最后写入者胜。
+并发语义：同文档并发提交不炸、不重、最后写入者胜。
 - 文档登记用单条 UPSERT（ON CONFLICT (doc_name) DO UPDATE）：并发事务
   在文档行锁上排队，拿到的是前一个事务提交后的最新行；行锁持有到本事务
   commit，「删旧 chunk + 插新 chunk」都在锁内完成——整个替换段被行锁
@@ -14,17 +14,17 @@
   旧行锁，先到事务提交后的新行不在其删除范围内 → INSERT 撞 UNIQUE 抛
   UniqueViolation（并发首插/交错提交都会触发）；UPSERT 天然免疫
 
-响应缓存失效（批次四）：入库/删除提交成功后递增知识库版本
+响应缓存失效：入库/删除提交成功后递增知识库版本
 （cache.bump_kb_version）——响应缓存键携带版本号，版本一变旧条目失联。
 哈希相同跳过（增量同步）不改内容，不递增版本。bump 失败静默：
 Redis 故障期间缓存读写一起降级，不存在"没失效但还在服务"的窗口。
 
-全文检索向量（批次六）：入库时用应用层 jieba 分词写 tsv 列
+全文检索向量：入库时用应用层 jieba 分词写 tsv 列
 （to_tsvector('simple', 分词拼接文本)，GIN 索引见 db.init_tables）。
 已知运维约束：历史文档的 tsv 为空（增量哈希跳过不回填）——schema 变更后
 必须跑一次全量重建（scripts/ingest_docs.py --rebuild --yes，唯一入库通道）。
 
-向量空间戳（批次二十五，ADR-020）：documents.embed_provider 记录该文档
+向量空间戳（ADR-020）：documents.embed_provider 记录该文档
 向量产自哪个嵌入通道（cloud/local，init_tables 的 ALTER 带默认回填存量行）。
 入库时随 UPSERT 写入当前配置；查询侧经 embed_space_ok 对账——不一致 fail-fast
 （云/本地模型即使同为 1024 维，语义空间也互不可比，混用 = 检索静默垃圾结果）。
@@ -51,7 +51,7 @@ def get_stored_hash(doc_name: str) -> str | None:
     return row[0] if row else None
 
 def embed_space_ok() -> tuple[bool, str]:
-    """向量空间对账（批次二十五）：库中向量空间与当前嵌入配置是否一致。
+    """向量空间对账：库中向量空间与当前嵌入配置是否一致。
 
     :return: (一致?, 空间说明)。库空 = 无约束恒一致；不一致的调用方
              （searcher）抛 EmbeddingError 带重嵌入指引——fail-fast，
@@ -88,7 +88,7 @@ def save_document(doc_name: str, chunks: list, content_hash: str | None = None) 
         with conn.cursor() as cur:
             # 文档登记：单条 UPSERT——并发同文档在此排队拿行锁，
             # 冲突路径更新原行（id 稳定），不存在撞 UNIQUE 的窗口。
-            # embed_provider（批次二十五）：本批向量产自当前配置的嵌入通道
+            # embed_provider：本批向量产自当前配置的嵌入通道
             cur.execute(
                 """INSERT INTO documents (doc_name, total_chunks, content_hash, embed_provider)
                    VALUES (%s, %s, %s, %s)
@@ -113,11 +113,11 @@ def save_document(doc_name: str, chunks: list, content_hash: str | None = None) 
                      c.content, c.page,
                      json.dumps(c.extra, ensure_ascii=False),
                      str(vec),                    # pgvector 接受 "[0.1,2.3,...]" 字符串字面量
-                     to_tsvector_text(c.content), # 批次六：应用层分词 → tsvector（simple 按空格切）
+                     to_tsvector_text(c.content), # 应用层分词 → tsvector（simple 按空格切）
                     ),
                 )
         conn.commit()
-    bump_kb_version()          # 批次四：提交成功才失效——失败静默（Redis 降级契约）
+    bump_kb_version()          # 提交成功才失效——失败静默（Redis 降级契约）
     return len(chunks)
 
 def list_documents() -> list[dict]:
@@ -159,5 +159,5 @@ def delete_document(doc_name: str) -> int:
             row = cur.fetchone()
             conn.commit()
     if row:
-        bump_kb_version()      # 批次四：删除同样失效（文档没了，旧答案可能还引用它）
+        bump_kb_version()      # 删除同样失效（文档没了，旧答案可能还引用它）
     return row[0] if row else 0

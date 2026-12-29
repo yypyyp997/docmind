@@ -2,7 +2,7 @@
 
 依赖：storage 测试隔离已就位（docmind_test 库）+ config.settings（API_KEY 开发模式为空 = 跳过认证）。
 注意：API_KEY 非空时需要带 X-API-Key 头——测试通过 monkeypatch 控制 API_KEY 状态。
-批次十一 ACL：档位判定矩阵 + 映射钥匙认证 + allowed_groups 透传 + 缓存键档位段。
+一 ACL：档位判定矩阵 + 映射钥匙认证 + allowed_groups 透传 + 缓存键档位段。
 """
 import os
 import uuid
@@ -50,10 +50,10 @@ def test_search_auth_mode_correct_key(monkeypatch):
                        headers={"X-API-Key": "secret-key-123"})
     assert resp.status_code == 200
 
-# ---------- 批次十一 ACL：档位判定与检索过滤 ----------
+# ---------- 一 ACL：档位判定与检索过滤 ----------
 
 class TestACLClearance:
-    """批次十一：认证矩阵扩展 + 档位判定 + allowed_groups 透传 + 缓存键档位段。
+    """认证矩阵扩展 + 档位判定 + allowed_groups 透传 + 缓存键档位段。
 
     开发模式（API_KEY 空）= public 档：dev 不再匿名全量（fail-safe 方向的默认）。
     monkeypatch 直接改 settings 实例属性（与既有认证测试同款手法），测完自动还原。
@@ -347,7 +347,7 @@ class TestAskStreamEndpoint:
         assert "依赖注入是 FastAPI 核心机制" in prompt   # 第一轮回答进提示词
 
 
-# ---------- 批次十二：会话归属校验（ADR-009） ----------
+# ---------- 会话归属校验（ADR-009） ----------
 
 class TestSessionOwnership:
     """A 钥匙建的会话，B 钥匙续不得（404 不泄露存在性）；自己续正常；

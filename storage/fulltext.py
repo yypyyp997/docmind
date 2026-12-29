@@ -1,4 +1,4 @@
-"""全文检索通道（批次六）：jieba 应用层分词 → PG tsvector('simple') + GIN。
+"""全文检索通道：jieba 应用层分词 → PG tsvector('simple') + GIN。
 
 为什么分词在应用层：云托管 PG（RDS 类）装不了 zhparser/pg_jieba 等第三方中文
 分词扩展，应用层分词 + tsvector('simple') 是该约束下的企业标准方案——PG 只负责
@@ -53,7 +53,7 @@ def fulltext_search(
     token 经 plainto_tsquery 安全 lexize——特殊字符无注入/语法风险。
     :param tokens: tokenize 产物（原样透传即可，函数内截断与清洗）
     :param doc_name: 可选，按文档过滤（与向量通道同款 metadata filter）
-    :param allowed_groups: 可选，可见分组前缀白名单（批次十一 ACL；与向量通道
+    :param allowed_groups: 可选，可见分组前缀白名单（ACL；与向量通道
                            同源执行——None = 不过滤，空列表 = 什么都不可见）
     :return: 与 search() 同构的字典列表（chunk_id/heading_path/content/page/
              doc_name + fulltext_score），按相关性降序
@@ -69,7 +69,7 @@ def fulltext_search(
         where += " AND d.doc_name = %s"
         params.append(doc_name)
     if allowed_groups is not None:
-        # ACL（批次十一）：与向量通道同源的 SQL 层白名单收窄
+        # ACL：与向量通道同源的 SQL 层白名单收窄
         where += " AND split_part(d.doc_name, '/', 1) = ANY(%s)"
         params.append(list(allowed_groups))
     sql = f"""

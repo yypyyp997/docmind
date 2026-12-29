@@ -1,11 +1,11 @@
-"""embedding 向量化供应商层（批次二十五，ADR-020）：统一接口 + 分别实现 + 工厂。
+"""embedding 向量化供应商层（ADR-020）：统一接口 + 分别实现 + 工厂。
 
 三层结构（策略模式 + 简单工厂），入口契约不变（searcher / api / ingest_docs /
 评估 harness 全部调用点零改动）：
 - 统一接口 = EmbeddingProvider（抽象基类）：embed(texts) → 等长 1024 维向量列表，
   失败抛 EmbeddingError——这就是嵌入通道的全部契约。
 - 分别实现：
-    DashScopeEmbedding  cloud 实现——DashScope text-embedding-v4（批次二实现
+    DashScopeEmbedding  cloud 实现——DashScope text-embedding-v4（实现
                         搬进类，批量/重试/校验语义逐条不变）
     LocalEmbedding      local 实现——sentence-transformers 本地模型（默认
                         BAAI/bge-large-zh-v1.5，1024 维与云通道对齐，
@@ -21,7 +21,7 @@
 库中每行 documents.embed_provider 记录向量来源，查询侧对账 fail-fast
 （document_store.embed_space_ok / searcher 开头），不静默混用。
 
-cloud 实现契约（批次二原样）：
+cloud 实现契约（原样）：
 - 批量规则：DashScope 单次请求最多 10 条文本，超过自动分批。
 - 失败契约：API 异常/状态码非 200/维度不符 → EmbeddingError（带原因）。
 - 可靠性：单批次「调用 + 校验」为重试单元——瞬时失败（超时/限流/5xx）
@@ -31,7 +31,7 @@ cloud 实现契约（批次二原样）：
   测试替换约定：patch storage.embedder.dashscope 或模块级 _call_embedding，
   实现运行时查找同名——与既有测试惯例一致。
 
-local 实现契约（批次二十五）：
+local 实现契约：
 - 依赖边界：lazy import——不装依赖的机器导入本模块不报错，调用到才报带安装
   指引的错误（与 retrieval/local_reranker 同惯例）；模型进程内单例
   （GB 级权重只加载一次），device 自动选 CUDA（5060 Ti）否则 CPU。
@@ -96,7 +96,7 @@ def _call_embedding(batch:list[str], batch_no:int, total:int, api_key:str)->list
     return batch_vectors
 
 class DashScopeEmbedding(EmbeddingProvider):
-    """cloud 实现：DashScope text-embedding-v4（批次二实现原样搬进类，语义零变化）。"""
+    """cloud 实现：DashScope text-embedding-v4（实现原样搬进类，语义零变化）。"""
 
     provider_id = "cloud"
 

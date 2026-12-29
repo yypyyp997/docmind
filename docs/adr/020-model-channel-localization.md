@@ -34,7 +34,7 @@
 
 5. **测试分档（deployment tier ≠ test tier）**：`tests/conftest.py` 在 settings 实例化前钉 `LLM_PROVIDER=cloud`、`EMBED_PROVIDER=cloud`、`RERANK_ENGINE=api`——业务测试恒测业务逻辑（供应商全 mock，不被本地模型拖慢/污染）；本地通道行为由 `tests/test_providers.py` 传输层打桩覆盖（10 用例：三工厂分派断言、假 httpx 请求体/SSE/usage 末帧、嵌入维度契约）。真链路归 runbook（操作手册）冒烟。基线：**328 passed + 1 skipped**。
 
-6. **评估尺子不随通道切换**：faithfulness（忠实度）judge（评审模型）保持云端主力模型——历史分数全部出自云端 judge，换本地 8B 当 judge 等于换尺子，跨批次回归失去可比性。judge 通道可配置化挂升级触发器，不为一次评估动代码。
+6. **评估尺子不随通道切换**：faithfulness（忠实度）judge（评审模型）保持云端主力模型——历史分数全部出自云端 judge，换本地 8B 当 judge 等于换尺子，跨版本回归失去可比性。judge 通道可配置化挂升级触发器，不为一次评估动代码。
 
 ## 验证记录
 

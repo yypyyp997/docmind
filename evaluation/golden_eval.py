@@ -1,7 +1,7 @@
-"""检索评估 harness（批次五）：黄金集驱动的检索层评估——评估先行，当批次六的尺子。
+"""检索评估 harness：黄金集驱动的检索层评估——评估先行，当的尺子。
 
-黄金集：evaluation/golden_set.jsonl（批次七起含多轮用例，本 harness 自动跳过——
-固定查询口径（62 条）保持跨批次可比；多轮用例走 agentic_eval 的端到端口径）
+黄金集：evaluation/golden_set.jsonl（起含多轮用例，本 harness 自动跳过——
+固定查询口径（62 条）保持跨版本可比；多轮用例走 agentic_eval 的端到端口径）
 指标（doc 级判定：结果 chunk 的 doc_name 落在标注相关文档集合内即命中）：
 - recall@k:  top-k 覆盖的相关文档比例（多相关文档按比例计分）
 - MRR:       第一个相关文档排名（1 起）的倒数，全序计算
@@ -10,11 +10,11 @@
 embedding 全量批量一次，两条管线复用同一查询向量——embedding 调用数与管线数无关。
 切片汇总：总体 + 按 domain / lang_target / difficulty，逐例与汇总存档 evaluation/results/。
 
-批次八：--rerank-engine 覆盖精排引擎（ADR-006 对比评估）——同一把尺子（黄金集 62
+--rerank-engine 覆盖精排引擎（ADR-006 对比评估）——同一把尺子（黄金集 62
 条）跑 api 精排与本地 cross-encoder 精排，出 recall/MRR/耗时对比表；local 需已安装
 sentence-transformers（可选依赖，见 retrieval/local_reranker.py）。
 
-批次十：小节级标注（ADR-007）——golden_set 可选 section_hints 字段（每条 {"doc",
+小节级标注（ADR-007）——golden_set 可选 section_hints 字段（每条 {"doc",
 "key"}，key 为标题关键字子串，空串 = 无标题语料的文档级标注），逐例与汇总新增
 section_hit@3 / section_mrr 双口径指标，存档新增 heading_paths（与 ranked_docs
 对位）。doc 级口径与历史完全一致，两套分数并存互不替代。
@@ -23,7 +23,7 @@ section_hit@3 / section_mrr 双口径指标，存档新增 heading_paths（与 r
     python evaluation/golden_eval.py                     # 双管线全量 + 存档
     python evaluation/golden_eval.py --mode vector       # 只跑单管线
     python evaluation/golden_eval.py --limit 5           # 试跑前 5 条
-    python evaluation/golden_eval.py --tag baseline      # 存档标签（批次六 before 用 baseline）
+    python evaluation/golden_eval.py --tag baseline      # 存档标签（before 用 baseline）
     python evaluation/golden_eval.py --mode rerank --rerank-engine local --tag rerank_local
                                                          # 本地 cross-encoder 对比跑（ADR-006）
 """
@@ -78,7 +78,7 @@ def keyword_hit_at_k(results: list[dict], keywords: list[str], k: int) -> bool:
 
 
 def section_hit_at_k(results: list[dict], section_hints: list[dict] | None, k: int) -> bool:
-    """section 级 hit@k（批次十）：top-k 里存在落在标注小节内的 chunk 即命中。
+    """section 级 hit@k：top-k 里存在落在标注小节内的 chunk 即命中。
 
     hint = {"doc": 文档名, "key": 标题关键字}；chunk 命中条件 = doc_name 相同且
     key 是其 heading_path 的子串。key 为空串 = 该文档无标题结构，任意 chunk 计
@@ -95,7 +95,7 @@ def section_hit_at_k(results: list[dict], section_hints: list[dict] | None, k: i
 
 
 def section_mrr(results: list[dict], section_hints: list[dict] | None) -> float:
-    """section 级 MRR（批次十）：第一个落在标注小节内的 chunk 排名（1 起）倒数；未命中 0。"""
+    """section 级 MRR：第一个落在标注小节内的 chunk 排名（1 起）倒数；未命中 0。"""
     hints = {(h.get("doc"), h.get("key") or "") for h in section_hints or []}
     if not hints:
         return 0.0
@@ -116,8 +116,8 @@ def load_golden() -> list[dict]:
     ]
     if not cases:
         raise SystemExit(f"黄金集为空: {GOLDEN_PATH}")
-    # 多轮用例（批次七起，带 history）是端到端口径的题，检索层口径的题面必须是
-    # 固定查询——跳过以保持 62 条基线的跨批次可比性（批次七 before/after 对照依赖）
+    # 多轮用例（起，带 history）是端到端口径的题，检索层口径的题面必须是
+    # 固定查询——跳过以保持 62 条基线的跨版本可比性（before/after 对照依赖）
     multi = [c["id"] for c in cases if c.get("history")]
     if multi:
         print(f"跳过多轮用例 {len(multi)} 条（检索层口径固定查询，多轮走 agentic_eval）")
@@ -157,7 +157,7 @@ def run_mode(
             "first_relevant_rank": rank,
             "mrr": doc_mrr(results, relevant),
             "hit@3": keyword_hit_at_k(results, c["keywords"], 3),
-            "heading_paths": [r.get("heading_path") for r in results],  # 与 ranked_docs 对位（批次十）
+            "heading_paths": [r.get("heading_path") for r in results],  # 与 ranked_docs 对位
             "section_hit@3": section_hit_at_k(results, c.get("section_hints"), 3),
             "section_mrr": section_mrr(results, c.get("section_hints")),
         }
@@ -225,7 +225,7 @@ def save_archive(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="黄金集检索评估 harness（批次五）")
+    parser = argparse.ArgumentParser(description="黄金集检索评估 harness")
     parser.add_argument("--mode", choices=["vector", "rerank", "both"], default="both")
     parser.add_argument("--limit", type=int, default=None, help="只跑前 N 条（试跑）")
     parser.add_argument("--tag", default="run", help="存档文件名标签；基线存档建议 --tag baseline")

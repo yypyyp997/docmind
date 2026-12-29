@@ -1,15 +1,15 @@
-"""可观测性契约测试（批次二）：request_id 全链路 + usage 三维度记账 + stats 对账。
+"""可观测性契约测试：request_id 全链路 + usage 三维度记账 + stats 对账。
 
 Redis 计数跨测试累积——涉计数的用例先清 stats:* / usage:* 键；
 RAG 内部全 mock（不消耗真实额度）。
-批次四：stats 扩为六项（+cache_hits / +injection_flagged），精确字典断言同步。
-批次六：stats 扩为七项（+hybrid_degraded，混合召回全文通道降级计数）。
-批次七：stats 扩为九项（+rewrites / +weak_retrieval，查询理解计数；mock 路径
+stats 扩为六项（+cache_hits / +injection_flagged），精确字典断言同步。
+stats 扩为七项（+hybrid_degraded，混合召回全文通道降级计数）。
+stats 扩为九项（+rewrites / +weak_retrieval，查询理解计数；mock 路径
 单轮直通不触发，两键恒零——计数联动在 api 层，应用序列见 _APPLY_API.md）。
-批次八：stats 扩为十项（+rerank_degraded，精排主引擎失败计数；mock 路径
+stats 扩为十项（+rerank_degraded，精排主引擎失败计数；mock 路径
 不触发，恒零——触发语义在 retrieval 层，见 test_hybrid.py 引擎用例）。
-批次十四：stats 扩为十一项（+stream_aborted，客户端断开止损计数）。
-批次十九：stats 扩为十四项（+llm_breaker_open / +llm_breaker_rejected /
+stats 扩为十一项（+stream_aborted，客户端断开止损计数）。
+stats 扩为十四项（+llm_breaker_open / +llm_breaker_rejected /
 +embed_degraded，LLM 熔断与向量化降级计数；mock 路径不触发，三键恒零——
 熔断触发语义在 utils.circuit_breaker 与图层接线，见 test_circuit_breaker.py）。
 """
@@ -53,7 +53,7 @@ def _flush_prefixes(*prefixes):
 
 
 def _mm(text, usage=None):
-    """多模态端点响应替身（批次七端点迁移）：choices[0].message.content = [{'text': ...}]。"""
+    """多模态端点响应替身（端点迁移）：choices[0].message.content = [{'text': ...}]。"""
     return MagicMock(status_code=200,
                      output=MagicMock(choices=[MagicMock(
                          message=MagicMock(content=[{"text": text}]))]),
@@ -208,7 +208,7 @@ class TestUsageAccounting:
         assert usage.get_usage(key_id="anon")["global"]["requests"] == 1
 
     def test_stream_usage_uses_final_frame_not_per_frame_sum(self):
-        """多模态流式每帧带累计 usage（批次七端点迁移），LangChain 聚合 chunk
+        """多模态流式每帧带累计 usage（端点迁移），LangChain 聚合 chunk
         时 usage 逐帧相加——中间帧挂账会把账本加成天价；只有收尾帧
         （finish_reason 非 null）允许挂账。mock 两帧都带 usage，断言取末帧值。"""
         _flush_prefixes("usage:")
@@ -261,7 +261,7 @@ class TestStats:
     def test_counters_reconcile_with_requests(self):
         """连续请求后计数逐项对上：请求 / 降级 / 检空 / 限流拒绝 / 缓存命中 / 注入标记
         / 混合降级 / 改写 / 弱检索 / 精排降级 / 流式中止 / LLM 熔断开启与快败 /
-        向量化降级（批次十九；mock 路径单轮直通 → 后七键恒零。注：降级 ask 的
+        向量化降级（mock 路径单轮直通 → 后七键恒零。注：降级 ask 的
         瞬时失败会进熔断器计数，但阈值 5 之下的失败不动 stats）"""
         _flush_prefixes("stats:", "ratelimit:", "resp:")
         _json_ask()
@@ -302,8 +302,8 @@ class TestStats:
                                      "llm_breaker_rejected": 0, "embed_degraded": 0}
 
     def test_stats_endpoint_shape(self):
-        """GET /api/stats：十四项计数、整数类型（批次八 +rerank_degraded，
-        批次十四 +stream_aborted，批次十九 +llm_breaker_open/llm_breaker_rejected/
+        """GET /api/stats：十四项计数、整数类型（+rerank_degraded，
+        四 +stream_aborted，九 +llm_breaker_open/llm_breaker_rejected/
         embed_degraded）"""
         body = client.get("/api/stats").json()
         assert set(body) == {"requests", "degraded", "empty_retrieval",

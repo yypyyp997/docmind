@@ -1,8 +1,8 @@
 """faithfulness 轻量版单测：真实 LLM 判定 + Key 缺失契约。真实调用消耗少量额度。
 
-批次八：元陈述豁免（gs-041 教训）——judge 曾把"知识库中没有相关内容"判成
+元陈述豁免（gs-041 教训）——judge 曾把"知识库中没有相关内容"判成
 编造断言；规则 4 显式豁免覆盖范围说明，真实调用用例固化该边界。
-批次九：judge 调用锁定 temperature=0（判定可复现，与仲裁链同款）——mock 契约
+judge 调用锁定 temperature=0（判定可复现，与仲裁链同款）——mock 契约
 用例固化参数传递，不烧额度；真实调用用例不变。
 """
 
@@ -30,7 +30,7 @@ def test_hallucinated_answer():
     assert len(result["unsupported_claims"]) >= 1
 
 def test_meta_statement_not_hallucination():
-    """元陈述豁免（批次八，gs-041 教训）：回答声明"参考内容未涵盖某话题"
+    """元陈述豁免（gs-041 教训）：回答声明"参考内容未涵盖某话题"
     是覆盖范围说明，不是编造——judge 不得判 False、不得列出编造点。"""
     result = judge_faithfulness(
         question="深蹲时应该佩戴护膝吗",
@@ -50,7 +50,7 @@ def test_missing_key_contract(monkeypatch):
     assert result["faithful"] is None
 
 def test_judge_temperature_locked():
-    """批次九（mock 契约，不烧额度）：judge 调用锁定 temperature=0——判定可复现。
+    """（mock 契约，不烧额度）：judge 调用锁定 temperature=0——判定可复现。
 
     gs-048 探针：默认温度下同一输入判定会翻转（[True, False, False]），
     评估尺子必须锁采样——与仲裁链同款（temperature=0）。"""

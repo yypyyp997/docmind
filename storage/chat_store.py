@@ -10,7 +10,7 @@
 - 向量复用：user 消息的向量 = 知识库检索已算好的问题向量（零额外调用）；
   assistant 消息入库时单独向量化（用户可能引用回答原文追问）
 - 会话隔离：召回范围严格限定 session_id 内——跨会话是隐私边界
-- 会话归属（批次十二，ADR-009）：归属登记在 chat_sessions 表（owner = 调用方
+- 会话归属（ADR-009）：归属登记在 chat_sessions 表（owner = 调用方
   身份），续会话先验归属再装配——session_id 本身不再是有凭即入的钥匙
 """
 from config.settings import settings
@@ -29,7 +29,7 @@ def new_session_id() -> str:
     return uuid.uuid4().hex
 
 def bind_session_owner(session_id: str, owner: str) -> bool:
-    """登记会话归属（批次十二，ADR-009）：新会话创建时调用。
+    """登记会话归属（ADR-009）：新会话创建时调用。
 
     幂等不覆盖：ON CONFLICT DO NOTHING——续会话重复登记是无害 no-op，
     已有归属永不被后来者改写（改写即越权）。

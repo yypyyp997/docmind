@@ -75,7 +75,7 @@ def test_answer_embed_failure_still_persists(monkeypatch):
     assert len(chat_store.get_recent(sid, limit=2)) == 2
 
 
-# ---------- 会话归属（批次十二，ADR-009）----------
+# ---------- 会话归属（ADR-009）----------
 
 def test_bind_and_get_session_owner_roundtrip():
     """登记 → 查询闭环；未登记的会话查归属 = None（按拒绝处理）"""
@@ -92,7 +92,7 @@ def test_bind_idempotent_never_overwrites():
     assert chat_store.get_session_owner(sid) == "key:first"
 
 
-# ---------- 并发正确性（批次十四，ADR-010）----------
+# ---------- 并发正确性（ADR-010）----------
 
 def test_bind_session_owner_concurrent_first_wins():
     """并发登记同一会话：全部返回成功但只有首个 owner 落库（ON CONFLICT 幂等的并发验证）"""

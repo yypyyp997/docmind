@@ -1,6 +1,6 @@
-"""精排供应商层（批次二十五，ADR-020）：统一接口 + 分别实现 + 工厂 + 降级链。
+"""精排供应商层（ADR-020）：统一接口 + 分别实现 + 工厂 + 降级链。
 
-三层结构（策略模式 + 简单工厂），把批次八留在检索编排层的引擎分流收口到本层：
+三层结构（策略模式 + 简单工厂），把留在检索编排层的引擎分流收口到本层：
 - 统一接口 = RerankFn 函数契约（精排是无状态操作，函数签名即接口）：
       reranker(query: str, docs: list[dict], top_n: int) -> list[dict]
   输入召回切片列表，输出按相关性重排后的前 top_n 条（字段结构不变）。
@@ -15,7 +15,7 @@
 
 业务层唯一入口 = rerank_with_fallback()：引擎选择 + auto 降级链 + rerank_degraded
 计数全部收口本层——searcher（检索编排层）一行调用，不再出现任何引擎判断。
-降级链语义与批次八逐条一致：
+降级链语义与逐条一致：
     api/local 引擎失败 → 计数 + 日志 → 返回召回序（检索不因精排挂而失败）
     auto 引擎失败     → 本地兜底 → 兜底也失败 → 返回召回序
                       （降级链每一跳都不阻断；计数只记主引擎失败——
@@ -62,9 +62,9 @@ def get_reranker(engine: str | None = None) -> RerankFn:
 def rerank_with_fallback(query: str, docs: list[dict], top_n: int) -> list[dict]:
     """精排执行口（业务层唯一入口）：选引擎 → 执行 → 失败按降级链走。
 
-    降级链（批次八语义原样，本层收口）：
+    降级链（语义原样，本层收口）：
     - 主引擎（RERANK_ENGINE 指定）失败 → rerank_degraded 计数 + 日志可观测
-      （批次七前是静默降级，批次八起对齐 hybrid_degraded 先例）
+      （前是静默降级，起对齐 hybrid_degraded 先例）
     - auto：主引擎（api）失败 → 本地兜底 → 兜底也失败 → 召回序
     - api / local：失败 → 召回序（召回 RRF 序）
     计数口径：只记主引擎失败一次——兜底失败已无再降级对象。

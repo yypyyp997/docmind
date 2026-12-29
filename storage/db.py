@@ -2,11 +2,11 @@
 
 设计：
 - 连接串走 settings.ACTIVE_DATABASE_URL——ENV 决定开发库/测试库，
-  与 alembic/env.py 同一开关（批次三接线修正：原先直连 DATABASE_URL，
+  与 alembic/env.py 同一开关（接线修正：原先直连 DATABASE_URL，
   测试里事后设 os.environ 对已实例化的 settings 单例无效，本地跑测试
   会把测试数据写进开发库；conftest 现在在 settings 实例化之前设 ENV=test，
   套件统一走测试库）
-- 批次十四（ADR-010）：连接池落地——兑现本模块原 docstring「连接池等上量
+- （ADR-010）：连接池落地——兑现本模块原 docstring「连接池等上量
   后再优化」的欠条。psycopg_pool 惰性单例（首用创建，进程内复用），
   min/max/借用超时全走 settings；get_connection() 返回统一的 with 上下文，
   退出时提交/回滚语义与原直连完全一致，全仓 25 个调用点零改动
@@ -15,7 +15,7 @@
 - 池满：借用等待 DB_POOL_TIMEOUT_SECONDS 秒后按连接失败处理（StorageError，
   与原直连失败同一降级出口）——不无限排队，过载快速失败。
 - init_tables() 幂等：CREATE TABLE IF NOT EXISTS + ADD COLUMN IF NOT EXISTS，
-  跑多少遍表结构都一样（批次六的 tsv 列与 GIN 索引沿用该惯例）
+  跑多少遍表结构都一样（的 tsv 列与 GIN 索引沿用该惯例）
 """
 from contextlib import contextmanager
 
@@ -115,11 +115,11 @@ def init_tables():
     """建表（幂等）。表结构：
     documents: 文档级元数据，一个文档对应一次 ingest
     chunks:    入库的文本块，通过外键挂在文档下，文档删除时级联删除；
-               tsv = 全文检索向量（批次六，应用层 jieba 分词写入，GIN 索引）
+               tsv = 全文检索向量（应用层 jieba 分词写入，GIN 索引）
     """
     with get_connection() as conn:
         with conn.cursor() as cur:
-            # 批次二十六销项：新库自动启用 pgvector（幂等；此前新库要手动执行）
+            # 销项：新库自动启用 pgvector（幂等；此前新库要手动执行）
             cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
             conn.commit()
             cur.execute("""
@@ -148,7 +148,7 @@ def init_tables():
             cur.execute("ALTER TABLE chunks ADD COLUMN IF NOT EXISTS embedding vector(1024)")
             cur.execute("ALTER TABLE chunks ADD COLUMN IF NOT EXISTS tsv tsvector")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING GIN (tsv)")
-            # 批次二十五（ADR-020）向量空间戳：documents 行记嵌入来源（cloud/local）。
+            # （ADR-020）向量空间戳：documents 行记嵌入来源（cloud/local）。
             # 嵌入模型决定向量语义空间——云 text-embedding-v4 与本地 bge 即使同为
             # 1024 维，空间也互不可比，混用 = 检索静默垃圾结果。ALTER 带 DEFAULT
             # 会把存量行回填 'cloud'（当前库里全是 text-embedding-v4 的向量，正确）。

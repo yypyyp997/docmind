@@ -5,7 +5,7 @@
 - mock dashscope.MultiModalConversation.call（生成层不在本层测真实调用）
 - 只测 LangGraph 的编排契约：节点串联、条件边回环、状态传递、引用解析、降级路径
 
-批次七（查询理解）mock 约定：
+（查询理解）mock 约定：
 - ask() 路径 dashscope 按「调用序」分流（side_effect 列表 = 执行顺序：浓缩/仲裁/
   改写在前、生成在后）；流式用 kwargs.get("stream") 分流——只有生成走 _stream，
   查询理解恒为非流式 _generate（无流式回调，不进 messages 事件流）
@@ -14,7 +14,7 @@
 - 契约变化点：检索空 → grade 判弱 → 触发一次补救改写。原「完全不调 LLM」
   变为「生成调用为零、改写调用一次」——两个空检索用例按新契约更新
 
-批次八（检索质量仲裁）mock 约定：
+（检索质量仲裁）mock 约定：
 - grade 两级信号：分数带夹具按边界留余量选值（0.05=fast_fail、0.3=边缘带、
   0.9=fast_pass），避免依赖 settings 默认值的边界比较
 - 边缘带触发仲裁响应替身 _arbiter(answerable)：JSON 契约
@@ -22,16 +22,16 @@
 - grade_basis 是「最终一次 grade」的判定依据——补救回环后会被二轮判定覆盖，
   断言以终态为准
 
-批次九（判定可复现性）mock 约定：
+（判定可复现性）mock 约定：
 - 仲裁调用锁定 temperature=0（payload 断言）；生成调用不带温度键（端点默认）
   ——判定与生成的采样策略分层由专属用例固化（gs-048 探针：默认温度下
   同一输入三次判定 [True, False, False]，评估尺子带采样噪声）
 
-批次十一（ACL）mock 约定：
+（ACL）mock 约定：
 - allowed_groups 进初始 state 并透传 search_with_rerank：默认 None（不过滤，
   评估 harness 数字不变的对照保证），显式传入时原样透传（kwargs 捕获断言）
 
-批次十三（margin 快过）mock 约定：
+（margin 快过）mock 约定：
 - 异分数夹具 _vari（zip 逐位打分）——现有 _scored 统一分 = 分差 0，margin 天然
   不触发，既有边缘带用例语义不变；边界用例以浮点原值注入阈值钉 >= 语义
 """
@@ -60,7 +60,7 @@ def _scored(ctxs: list[dict], score: float) -> list[dict]:
 def _mock_llm(text: str, usage=None):
     """构造 dashscope 多模态端点响应替身（usage 可选：usage_metadata 记账用例）。
 
-    响应形态（批次七端点迁移）：choices[0].message.content = [{'text': ...}]。"""
+    响应形态（端点迁移）：choices[0].message.content = [{'text': ...}]。"""
     resp = MagicMock()
     resp.status_code = 200
     resp.output.choices = [MagicMock(message=MagicMock(content=[{"text": text}]))]
@@ -68,7 +68,7 @@ def _mock_llm(text: str, usage=None):
     return resp
 
 def _arbiter(answerable: bool, usage=None):
-    """仲裁响应替身（批次八）：输出契约 {"answerable": bool, "reason": str}。"""
+    """仲裁响应替身：输出契约 {"answerable": bool, "reason": str}。"""
     return _mock_llm('{"answerable": %s, "reason": "判定理由"}'
                      % ("true" if answerable else "false"), usage=usage)
 
@@ -99,14 +99,14 @@ class TestAskFlow:
         assert result["sources"][0]["page"] == 12
         assert result["rewrites"] == 0                  # 单轮直通：无浓缩无补救
         assert result["weak_retrieval"] is False        # 无精排分 → fail-open 不判弱
-        assert result["grade_basis"] == "no_score_fail_open"   # 判定依据可追溯（批次八）
+        assert result["grade_basis"] == "no_score_fail_open"   # 判定依据可追溯
 
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_ask_empty_retrieval_skips_generate_llm(self, mock_search, mock_llm_call):
         """空检索：补救改写原样返回 → 二轮仍空 → 生成 LLM 零调用，直接诚实话术。
 
-        批次七契约：检空触发 grade→rewrite（一次改写调用），改写原样返回不计次；
+        契约：检空触发 grade→rewrite（一次改写调用），改写原样返回不计次；
         生成调用始终为零（省钱+零幻觉）。
         """
         mock_search.return_value = []
@@ -136,7 +136,7 @@ class TestAskFlow:
 
 
 class TestACLPassThrough:
-    """批次十一 ACL：allowed_groups 进初始 state 并透传检索层（None = 不过滤）。"""
+    """一 ACL：allowed_groups 进初始 state 并透传检索层（None = 不过滤）。"""
 
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
@@ -172,7 +172,7 @@ class TestACLPassThrough:
 
 
 class TestQueryUnderstanding:
-    """批次七：condense + grade + rewrite 条件边回环（ADR-003 触发器 1 启用）。"""
+    """condense + grade + rewrite 条件边回环（ADR-003 触发器 1 启用）。"""
 
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
@@ -210,10 +210,10 @@ class TestQueryUnderstanding:
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_ask_weak_retrieval_triggers_rewrite_and_merge(self, mock_search, mock_llm_call):
-        """弱检索补救：深度噪声分（fast_fail）→ 改写重检索 → 后轮优先合并（批次八）。
+        """弱检索补救：深度噪声分（fast_fail）→ 改写重检索 → 后轮优先合并。
 
         0.05 < GRADE_EDGE_LOW：快速否决不吃 LLM；二轮 0.9 fast_pass。
-        合并契约（批次八）：后轮拥有槽位——同 chunk 保留后轮条目（分数与最终查询对应）。
+        合并契约：后轮拥有槽位——同 chunk 保留后轮条目（分数与最终查询对应）。
         """
         mock_search.side_effect = [_scored(CTX, 0.05), _scored(CTX, 0.9)]
         mock_llm_call.side_effect = [
@@ -321,13 +321,13 @@ class TestQueryUnderstanding:
                                    "total_tokens": 165}
 
 class TestRetrievalGrade:
-    """批次八：两级检索质量评估（快速通道 + 边缘带 LLM 仲裁，ADR-005）。"""
+    """两级检索质量评估（快速通道 + 边缘带 LLM 仲裁，ADR-005）。"""
 
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_edge_band_arbiter_answerable_blocks_rewrite(self, mock_search, mock_llm_call):
         """边缘带 + 仲裁"能回答"→ 不改写（gs-041 回归守卫：金块在场但分数低，
-        批次七阈值把它误判弱，改写反而把金块挤出 top3）。"""
+        阈值把它误判弱，改写反而把金块挤出 top3）。"""
         mock_search.return_value = _scored(CTX, 0.3)
         mock_llm_call.side_effect = [
             _arbiter(True),                                         # 第 1 次：仲裁
@@ -348,7 +348,7 @@ class TestRetrievalGrade:
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_arbiter_call_locked_temperature_generate_default(self, mock_search, mock_llm_call):
-        """批次九：仲裁调用锁定 temperature=0（判定可复现），生成调用不带温度键。
+        """仲裁调用锁定 temperature=0（判定可复现），生成调用不带温度键。
 
         gs-048 探针实测：默认温度下同一输入三次判定 [True, False, False]——
         评估尺子带采样噪声。判定类锁 0，生成类保持端点默认（采样策略分层）。"""
@@ -402,7 +402,7 @@ class TestRetrievalGrade:
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_arbiter_failure_falls_back_to_threshold(self, mock_search, mock_llm_call):
-        """仲裁失败回退批次七阈值语义（已知基线，不新造行为）：0.3 < 0.35 → 判弱。
+        """仲裁失败回退阈值语义（已知基线，不新造行为）：0.3 < 0.35 → 判弱。
         两轮仲裁都失败 → 终态 grade_basis 可追溯（arbiter_error_fallback）。"""
         mock_search.side_effect = [_scored(CTX, 0.3), _scored(CTX, 0.3)]
         mock_llm_call.side_effect = [
@@ -422,7 +422,7 @@ class TestRetrievalGrade:
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_arbiter_switch_off_uses_threshold(self, mock_search, mock_llm_call, monkeypatch):
-        """仲裁开关关：边缘带回批次七纯阈值判定（0.3 < 0.35 → 判弱补救），
+        """仲裁开关关：边缘带回纯阈值判定（0.3 < 0.35 → 判弱补救），
         快速通道不受影响（0.9 照样 fast_pass）——A/B 归因的对照形态。"""
         monkeypatch.setattr(settings, "GRADE_ARBITER_ENABLED", False)
         mock_search.side_effect = [_scored(CTX, 0.3), _scored(CTX, 0.9)]
@@ -439,13 +439,13 @@ class TestRetrievalGrade:
 
 
 class TestGradeMargin:
-    """批次十三：边缘带 margin 快过（ADR-005 升级触发器 1 结案）。
+    """边缘带 margin 快过（ADR-005 升级触发器 1 结案）。
 
     相对信号补绝对分数的缺：边缘带内 top1-top2 分差 ≥ GRADE_MARGIN_MIN →
     检索“拿得准”，免仲裁直接判好（fast_pass_margin，零 LLM）。阈值 0.10 由
     62 条金标准离线重跑校准（快过 9 例三代存档逐例零结果差）；分数并列
-    （分差 0）= 拿不准，照走仲裁。GRADE_MARGIN_ENABLED 关 = 批次八行为；
-    GRADE_ARBITER_ENABLED 关 = 批次七行为复现档，margin 惰性。"""
+    （分差 0）= 拿不准，照走仲裁。GRADE_MARGIN_ENABLED 关 = 行为；
+    GRADE_ARBITER_ENABLED 关 = 行为复现档，margin 惰性。"""
 
     def _vari(self, scores):
         """异分数夹具（现有 _scored 只打统一分，margin 需要分差）。"""
@@ -523,7 +523,7 @@ class TestGradeMargin:
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_margin_switch_off_keeps_arbiter(self, mock_search, mock_llm_call, monkeypatch):
-        """kill switch 关：分差再大也照走仲裁（批次八行为原样）。"""
+        """kill switch 关：分差再大也照走仲裁（行为原样）。"""
         monkeypatch.setattr(settings, "GRADE_MARGIN_ENABLED", False)
         mock_search.return_value = self._vari([0.30, 0.12])
         mock_llm_call.side_effect = [
@@ -538,7 +538,7 @@ class TestGradeMargin:
     @patch("dashscope.MultiModalConversation.call")
     @patch("retrieval.searcher.search_with_rerank")
     def test_margin_inert_when_arbiter_switch_off(self, mock_search, mock_llm_call, monkeypatch):
-        """仲裁开关关 = 批次七行为复现档：margin 惰性（分差 0.18 也不触发，
+        """仲裁开关关 = 行为复现档：margin 惰性（分差 0.18 也不触发，
         0.3 落阈值判定 < 0.35 → 判弱补救）——A/B 归因基线不被污染。"""
         monkeypatch.setattr(settings, "GRADE_ARBITER_ENABLED", False)
         mock_search.side_effect = [self._vari([0.30, 0.12]), _scored(CTX, 0.9)]
@@ -599,7 +599,7 @@ class TestAskStream:
         done = events[-1]
         assert deltas == done["answer"] == "深蹲时膝盖对准脚尖 [1]。"
         assert done["sources"][0]["ref"] == 1              # 引用解析与图路径同源
-        assert done["grade_basis"] == "no_score_fail_open" # 判定依据进 done（批次八）
+        assert done["grade_basis"] == "no_score_fail_open" # 判定依据进 done
 
     def test_stream_session_event_first(self):
         events = self._stream(session_id="sess-1")
@@ -634,7 +634,7 @@ class TestAskStream:
         assert not any(e["type"] == "done" for e in events)
 
     def test_stream_rewrite_event_contract(self):
-        """批次七事件契约：rewrite（source=condense|corrective）在对应 retrieved 前；
+        """事件契约：rewrite（source=condense|corrective）在对应 retrieved 前；
         补救回环下 retrieved 多次；done 带 rewrites / weak_retrieval / grade_basis。
         回归守卫：浓缩/改写/仲裁链已 bind(stream=False)——其 token 不得混进 delta
         （泄漏时 delta 会先于 rewrite 事件出现，序列断言先炸）。"""

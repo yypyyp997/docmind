@@ -1,13 +1,13 @@
 services:
   postgres:
     image: pgvector/pgvector:pg16
-    # 批次十六（ADR-012）慢查询监控面：三行启动参数装配观测底座——
+    # （ADR-012）慢查询监控面：三行启动参数装配观测底座——
     # shared_preload_libraries: pg_stat_statements 必须在 postmaster 启动时预加载
     #   （事后 ALTER SYSTEM 不生效，改它必须重建容器一次；数据在卷不丢）；
     # log_min_duration_statement: 超 500ms 的语句逐条记入容器日志（事件流现场，
     #   与 pg_stat_statements 聚合账本互补：账本找治理对象，日志找现场证据）；
     # track_io_timing: 补 I/O 耗时计量（缓存命中之外的读写时间），开销可忽略。
-    # 批次二十三（ADR-019）服务端超时三件套：应用层超时管不住数据库里的残留
+    # （ADR-019）服务端超时三件套：应用层超时管不住数据库里的残留
     #   执行——客户端断线后查询照跑、长事务挂住连接不还池、锁等待无限排队。
     #   服务端超时是最后一道闸：statement_timeout 30s 单条语句自杀线（本系统
     #   DB 相位基线 ~15ms，30s = 2000 倍余量）；idle_in_transaction 60s 挂死
@@ -28,7 +28,7 @@ services:
       - idle_in_transaction_session_timeout=60000
       - -c
       - lock_timeout=5000
-    # 批次二十三（ADR-019）容器资源防线：mem_limit 是防线不是调优——任一容器
+    # （ADR-019）容器资源防线：mem_limit 是防线不是调优——任一容器
     # 内存失控时被内核 OOM kill（内存溢出终止）只死自己，不拖垮整机（此前
     # 四容器均无上限，PG OOM = 全栈陪葬）。数值取"预期用量的数倍"封顶而非
     # 精调；soak（长时间稳定性压测）数据进来后再收紧。shm_size：PG 默认
@@ -40,7 +40,7 @@ services:
       POSTGRES_PASSWORD: docmind123
       POSTGRES_DB: docmind
     ports:
-      # 批次二十一（网络边界）：端口只绑回环地址——宿主机之外的任何机器都
+      # （网络边界）：端口只绑回环地址——宿主机之外的任何机器都
       # 够不着。容器间互通走 compose 内部网络（api 用服务名 postgres:5432），
       # 不受影响；宿主机侧工具（备份脚本/pytest/bench）走 127.0.0.1 也不受影响。
       # 生产环境若 PG 不需要从宿主机直连，可整段删掉 ports。
@@ -57,13 +57,13 @@ services:
 
   api:
     build: .
-    # 批次二十一（卡4 镜像版本化）：运行哪个版本由 .env 的 API_IMAGE_TAG
+    # （镜像版本化）运行哪个版本由 .env 的 API_IMAGE_TAG
     # （git 短哈希）决定——deploy.ps1 部署 / rollback.ps1 回滚都是"改这一行
     # + up"。默认 dev = 本地随手构建的开发版；告别永远不变的 0.1。
     image: docmind-api:${API_IMAGE_TAG:-dev}
     container_name: docmind-api
     ports:
-      # 批次二十一：本机调试面（bench/巡检/手动验证直连）。公网部署时删掉
+      # 本机调试面（bench/巡检/手动验证直连）。公网部署时删掉
       # 这个映射，只留 caddy 的对外端口——TLS 之后才是 API 的唯一入口。
       - "127.0.0.1:8001:8000"
     env_file:
@@ -74,12 +74,12 @@ services:
       # 元请求能通但大文件传输慢且断续，实测卡住检索（第一次向量化等权重下完
       # 才开始）。宿主机跑重嵌入同样需要：$env:HF_ENDPOINT="https://hf-mirror.com"
       HF_ENDPOINT: https://hf-mirror.com
-      # 批次二十一：Redis 密码进 URL（:密码@ 形态）。compose 从 .env 读
+      # Redis 密码进 URL（:密码@ 形态）。compose 从 .env 读
       # REDIS_PASSWORD 做插值；宿主机侧（pytest/脚本）走 .env 里的 REDIS_URL，
       # 两处同一密码——改密码时两行一起改。:? 语法 = 未设置直接报错拒启动
       # （fail fast，不让 API 带空密码连上去进入永久降级）。
       REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD 未在 .env 设置}@redis:6379/0"
-    # 批次二十三（ADR-019）：内存防线——Python + 检索栈实测 RSS（进程实际
+    # （ADR-019）：内存防线——Python + 检索栈实测 RSS（进程实际
     # 内存占用）约 200-300MB，1g = 三倍余量封顶（防线非精调）。
     mem_limit: 4g   # 批二十五：GPU 档正常时余量充足；CUDA 不可用回退 CPU 时权重进内存（嵌入1.3+精排1.1+torch0.5GB）也不撞线
     gpus: all
@@ -100,16 +100,16 @@ services:
 
   redis:
     image: redis:7-alpine
-    # 批次二十一（网络边界）：requirepass 强制鉴权——Redis 默认无密码，
+    # （网络边界）：requirepass 强制鉴权——Redis 默认无密码，
     # 摸到端口就能 FLUSHALL 清库。密码来自 .env 的 REDIS_PASSWORD。
-    # 批次二十一（卡2 持久化）：appendonly 追加持久化 + 具名卷——
+    # （持久化）appendonly 追加持久化 + 具名卷——
     # 此前持久化靠"运气"：镜像自带 VOLUME /data 生成的匿名卷 + RDB 定期
     # 快照，重建时恰好沿用旧匿名卷才没丢；down -v / 换机器 / 卷清理任一
     # 发生即清零。AOF 每秒 fsync（刷盘）一次、重启重放恢复，最多丢 1 秒
     # 写入；具名卷让这笔资产显式随项目走。切换当次账本从零（旧匿名卷退役，
     # 预期现象非故障）。用量数据若未来要做 SQL 层分析再落 PG（触发器驱动，
     # 现在不做）。
-    # 批次二十三（ADR-019）：内存防线 512m——当前用量 MB 级，余量百倍。
+    # （ADR-019）：内存防线 512m——当前用量 MB 级，余量百倍。
     # maxmemory + 驱逐策略不在此设：所有键均带 TTL，但驱逐可能误伤限流键
     # （限流失效比内存涨满更危险），列为触发器——巡检显示 Redis 内存超
     # 限额 70% 时再定策略（见 db_health.py 红线）。
@@ -122,7 +122,7 @@ services:
     ports:
       - "127.0.0.1:16379:6379"     # 宿主机 16379 避开常见冲突（和 PG 用 15432 同理）
     volumes:
-      - redis_data:/data           # 卡2：持久化从匿名卷运气升级为具名卷资产
+      - redis_data:/data           # 持久化从匿名卷运气升级为具名卷资产
     healthcheck:
       # $$ = compose 转义，容器 shell 里展开环境变量再鉴权
       test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
@@ -131,7 +131,7 @@ services:
       retries: 5
     restart: unless-stopped
 
-  # 批次二十一（网络边界）：TLS（传输层安全）反向代理——对外唯一入口。
+  # （网络边界）：TLS（传输层安全）反向代理——对外唯一入口。
   # tls internal = 自签证书（本机/演示形态，浏览器与 curl -k 会提示不受信）；
   # 真域名部署：把 docker/Caddyfile 第一行 :8443 换成域名并删掉 tls internal，
   # Caddy 自动向 Let's Encrypt 签发续期——入口唯一改动点。
@@ -139,7 +139,7 @@ services:
   caddy:
     image: caddy:2-alpine
     container_name: docmind-caddy
-    # 批次二十三（ADR-019）：内存防线——反向代理为轻进程，128m 封顶。
+    # （ADR-019）：内存防线——反向代理为轻进程，128m 封顶。
     mem_limit: 128m
     ports:
       # 生产=443；本机演示用 8443 避免与常见占用冲突

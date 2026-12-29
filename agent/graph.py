@@ -13,31 +13,31 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
 （实现与工厂在 agent.chat_models——本层只见 BaseChatModel 接口），直调 SDK
 的 token 不进图的事件流。
 
-批次一（并发防护）：
+（并发防护）：
 - 模型调用带超时与有限重试：非流式 _generate 以「调用 + 状态码校验」为重试单元
   （dashscope 对限流/5xx 返回非 200 响应对象而非异常，只圈调用会漏掉最该重试的场景）；
   流式 _stream 不重试——断流重发会让 SSE 客户端收到重复 token
 - 超时经 dashscope 的 request_timeout 按次覆盖（已核 SDK 源码：
   legacy_1x/client/base_api.py kwargs.pop("request_timeout")；流式语义 = chunk 间空闲超时）
 
-批次二（可观测性）：
+（可观测性）：
 - usage 记账：供应商响应的 usage 归一化为 LangChain 标准 usage_metadata（供应商
-  层职责）→ generate 节点回传进图状态 → api 层落 Redis 三维度。批次七起浓缩/改写的
+  层职责）→ generate 节点回传进图状态 → api 层落 Redis 三维度。起浓缩/改写的
   token 同样入账——每个会调 LLM 的节点都必须把 usage 并入 state
   （LangGraph 回传是整体覆盖不是增量，不合并就会丢账）
 
-批次四（注入防线）：
+（注入防线）：
 - 机制层清洗：检索内容在渲染进提示词前经 sanitize_context 清洗。清洗点唯一——
   _generate 里 JSON 与流式共用；contexts/sources 保持原始内容
 - injection_flagged 进图状态，api 层据此计数进 stats（观测职责在 api 层，图不碰存储）
 
-批次七（查询理解，ADR-003 预留的条件边触发器按计划启用）：
+（查询理解，ADR-003 预留的条件边触发器按计划启用）：
 - 多轮浓缩（condense）：历史只进生成提示词不进检索是缺口——"第二点展开说说"
   按字面检索必然跑偏。prepare_query 用 LCEL 子链（prompt | 轻模型 | 取响应）把
   追问+历史浓缩成独立检索式；单轮直通零调用
 - 弱检索补救（grade + rewrite）：启发式评估判弱则改写重检索，两轮结果在结果层
   合并（不加 rerank 调用）；REWRITE_MAX_ROUNDS 有界
-- 成本三件套：AGENTIC_REWRITE_ENABLED（kill switch，关 = 批次六行为原样）
+- 成本三件套：AGENTIC_REWRITE_ENABLED（kill switch，关 = 行为原样）
   + REWRITE_MAX_ROUNDS=1 + REWRITE_MODEL 轻模型（成本分层；
   模型名全走 settings 配置——qwen-turbo 下线事故后不再写死在代码里）
 - 降级方向：浓缩/改写失败保留原查询继续，绝不阻断问答主链路
@@ -50,36 +50,36 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
   messages 模式对非流式 LLM 调用也会发出完整 AIMessage（实测），不过滤会把
   浓缩/改写文本漏进 SSE 答案流（测试实锤后修复）
 
-批次八（检索质量仲裁，ADR-005/006）：
+（检索质量仲裁，ADR-005/006）：
 - grade 两级信号：快速通道（零 LLM：空→弱 / max≥上限→好 / max<下限→弱 /
   无精排分→fail-open 不判弱）+ 边缘带 LLM 仲裁（"这批切片能否回答问题"，
-  轻模型 1 次调用，失败回退批次七阈值语义）。批次七诊断：max 精排分与
+  轻模型 1 次调用，失败回退阈值语义）。诊断：max 精排分与
   金块是否在场几乎无关（在场最低 0.153 / 缺席最高 0.665），单一阈值假阳:真弱 =
   24:4——分数只配做带宽信号，判定交仲裁
 - grade_basis 全链路透出（JSON 响应 / done 事件 / 评估存档）：判弱/不判弱的
-  依据可追溯——批次七诊断被迫离线重跑 72 条的直接教训
+  依据可追溯——诊断被迫离线重跑 72 条的直接教训
 - 补救合并改后轮优先（retrieval.hybrid.merge_contexts）：rerank_score 跨查询
-  不可比，批次七的"分数取优"曾把二轮 rank3 金块挤出（gs-069）
-- 仲裁提示词渲染前过 sanitize_context（批次四原则延伸：提示词渲染点即清洗点）
-- 精排引擎选择与降级链在 retrieval.rerank_provider（本层零引擎知识，批次二十
+  不可比，的"分数取优"曾把二轮 rank3 金块挤出（gs-069）
+- 仲裁提示词渲染前过 sanitize_context（原则延伸：提示词渲染点即清洗点）
+- 精排引擎选择与降级链在 retrieval.rerank_provider（本层零引擎知识，十
   五收口）；精排失败计数+日志可观测
 - 浓缩/改写提示词补锚词保留规则（gs-070：浓缩丢了 FastAPI 主体词，金块够不着）
 
-批次九（判定可复现性，ADR-005 修订记录）：
+（判定可复现性，ADR-005 修订记录）：
 - 仲裁链锁定 temperature=0（_query_chain/make_llm/ChatModel 实现三层透传）——
   判定类 LLM 调用锁采样：gs-048 探针实测，默认温度下同一输入三次判定
   [True, False, False]，评估尺子与线上行为都不可复现。生成类调用（浓缩/改写/
   问答生成）保持端点默认不动——判定与生成的采样策略分层，也不给检索链路引入新变量
 
-批次十三（margin 相对信号快过，ADR-005 升级触发器 1 结案）：
+（margin 相对信号快过，ADR-005 升级触发器 1 结案）：
 - 边缘带内 top1-top2 分差 ≥ GRADE_MARGIN_MIN → 免仲裁直接判好（fast_pass_margin）——
-  绝对分数不可校准（批次七 24:4 教训），但相对分差是"检索拿得准"的信号；62 条
+  绝对分数不可校准（24:4 教训），但相对分差是"检索拿得准"的信号；62 条
   金标准离线重跑校准阈值 0.10：快过 9 例三代存档逐例核对与现行为零结果差，
   gs-053（margin 0.078，b11 改写真有收益）留在仲裁路径。GRADE_MARGIN_ENABLED
-  总开关（关 = 批次八行为）；GRADE_ARBITER_ENABLED=False 时 margin 惰性
-  （批次七行为复现档不被污染）
+  总开关（关 = 行为）；GRADE_ARBITER_ENABLED=False 时 margin 惰性
+  （行为复现档不被污染）
 
-批次十八（段级耗时观测，ADR-014）：
+（段级耗时观测，ADR-014）：
 - 每个节点经 _timed_node 包装：墙钟毫秒写进 state["timings"] 累积——与 usage
   记账同构（节点回传整体覆盖 → 先读 state 后合并）。执行过的节点键恒在，
   未执行的键缺席 = 未执行（单轮不触发补救时 rewrite_ms 缺席）；
@@ -91,7 +91,7 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
   SSE done 事件都带 timings 字段。三层证据链对齐：
   bench_load（端到端） ↔ timings（进程内段级） ↔ slow_queries（SQL 层）
 
-批次十九（LLM 供应商熔断，ADR-015）：
+（LLM 供应商熔断，ADR-015）：
 - agent.chat_models 的 ChatModel 实现是聊天类调用的唯一收口（生成/浓缩/改写/
   仲裁四类、JSON 与流式两形态全走同一实现层）——熔断闸挂在供应商层一处覆盖全部：
   ① allow() 前置：熔断开启期 CircuitOpenError 秒级拒绝（不烧供应商不排队），
@@ -99,14 +99,14 @@ messages 模式能透传 token 的前提：模型调用走 LangChain ChatModel �
      流式形态 → error 事件
   ② 瞬时失败按尝试计数：on_retry 钩子覆盖非末次尝试，打满重试的最后一次
      在 except 补计（is_transient_failure 判 True 才计）——确定性失败
-     （认证/参数）不计数，那是我们的 bug 不是供应商健康问题
+     （认证/参数）不计数，那是调用方的 bug 不是供应商健康问题
   ③ 成功清零/闭合：任一成功在 CLOSED 下清零连续计数，HALF_OPEN 下闭合熔断
 - 快败语义（显式降级，秒级返回）：供应商故障期用户拿到"检索结果 + 熔断提示"
-  而不是几分钟的白等——批次十八实测 LLM 段占 67-75%，这是故障期最大的体验
+  而不是几分钟的白等——实测 LLM 段占 67-75%，这是故障期最大的体验
   与容量保护
 - 嵌入不进闸：storage.embedder 单次调用天然快败（2×15s 上限），api 层显式 503
 
-批次二十五（模型通道本地化，ADR-020）：
+（模型通道本地化，ADR-020）：
 - 三条模型通道独立开关（LLM_PROVIDER / EMBED_PROVIDER / RERANK_ENGINE），
   云（DashScope）↔ 本地随时切换、可只切一条。供应商选择全部收口在各自的
   供应商层（策略模式 + 工厂，业务层零供应商知识）：
@@ -153,29 +153,29 @@ class QAState(TypedDict):
     question: str                    # 用户问题原话（生成提示词始终用它）
     doc_name: str                    # 可选文档过滤（"" = 不过滤）
     top_k: int                       # 返回切片数
-    search_query: str                # 实际用于检索的查询（浓缩/改写后；批次七）
+    search_query: str                # 实际用于检索的查询（浓缩/改写后）
     contexts: list[dict]             # 检索切片（searcher 返回结构，原始内容；补救回环后为两轮合并）
-    rewrite_rounds: int              # 已执行的补救改写轮数（批次七，有界）
-    rewrites: int                    # 已应用的查询改写次数（浓缩+补救，批次七，api 层计数用）
-    weak_retrieval: bool             # 最终检索是否仍判弱（质量残差信号，批次七）
-    grade_basis: str                 # 最终检索的判定依据（批次八：empty/fast_pass/fast_fail/
+    rewrite_rounds: int              # 已执行的补救改写轮数（有界）
+    rewrites: int                    # 已应用的查询改写次数（浓缩+补救，api 层计数用）
+    weak_retrieval: bool             # 最终检索是否仍判弱（质量残差信号）
+    grade_basis: str                 # 最终检索的判定依据（empty/fast_pass/fast_fail/
                                      # threshold/arbiter:answerable/arbiter:insufficient/
                                      # arbiter_error_fallback/no_score_fail_open；kill switch 关 = ""）
     query_vector: list[float] | None  # 问题向量（复用：知识库检索 + 会话召回；改写后的新查询重新向量化）
     history: list[dict]              # 装配好的对话历史 [{"role","content"}]
-    allowed_groups: list[str] | None  # 可见分组前缀白名单（批次十一 ACL；None = 不过滤，
+    allowed_groups: list[str] | None  # 可见分组前缀白名单（ACL；None = 不过滤，
                                      # 检索节点原样透传 recall 层，SQL 层收窄）
     context_text: str                # 编号后的检索内容文本（已清洗）
     answer: str                      # LLM 生成的答案原文
     sources: list[dict]              # 溯源结构（引用解析结果）
-    llm_error: str                   # LLM 调用失败信息（空 = 成功；熔断快败时为熔断提示，批次十九）
-    usage: dict | None               # 本轮全部 LLM 调用的 token 用量累计（生成+浓缩+改写+仲裁，批次七起合并记账）
-    timings: dict[str, float]        # 段级耗时（批次十八，ADR-014）：执行过的节点毫秒累积，
+    llm_error: str                   # LLM 调用失败信息（空 = 成功；熔断快败时为熔断提示）
+    usage: dict | None               # 本轮全部 LLM 调用的 token 用量累计（生成+浓缩+改写+仲裁，起合并记账）
+    timings: dict[str, float]        # 段级耗时（ADR-014）：执行过的节点毫秒累积，
                                      # 键名契约见 utils.timing（检索子段由 retrieve 节点并入）
-    injection_flagged: int           # 本轮检索内容中被清洗机制标记的疑似指令片段数（批次四）
+    injection_flagged: int           # 本轮检索内容中被清洗机制标记的疑似指令片段数
 
 def _timed_node(name: str, fn):
-    """节点计时包装器（批次十八）：墙钟毫秒写进 state["timings"] 累积。
+    """节点计时包装器：墙钟毫秒写进 state["timings"] 累积。
 
     config 透传：LangGraph 靠函数签名决定是否注入 RunnableConfig——包装器
     显式声明 config 参数（不声明的话流式回调链断掉，token 到不了 SSE），
@@ -205,10 +205,10 @@ def _retrieve(state: QAState) -> dict:
     生成提示词仍用 question 原话（回答要对齐用户的问法）。
     向量复用：查询未被改写时复用外部传入的问题向量（零额外调用）；
     改写后的新查询语义已变，必须重新向量化（传 None 让 searcher 现算）。
-    第二轮（补救后）与第一轮结果合并：后轮优先（批次八，ADR-005）——
+    第二轮（补救后）与第一轮结果合并：后轮优先（ADR-005）——
     rerank_score 跨查询不可比，不再按分数取优（gs-069 教训）。
 
-    段级耗时（批次十八）：searcher 内部的子段（recall/rerank/vector/fulltext/
+    段级耗时：searcher 内部的子段（recall/rerank/vector/fulltext/
     embed）经 contextvar 通道自报，这里捕获后随节点回传——包装器再把它
     并进 state 累计值；补救回环下本节点跑两轮，同名键自动累积。
     """
@@ -258,7 +258,7 @@ def _format_history(history: list[dict]) -> str:
     return "\n".join(lines)
 
 def _merge_usage(state_usage: dict | None, add: dict | None) -> dict | None:
-    """把一次 LLM 调用的 usage 并入累计值（批次二原则：所有调用都进账本）。
+    """把一次 LLM 调用的 usage 并入累计值（原则：所有调用都进账本）。
 
     LangGraph 节点回传是整体覆盖不是增量——每个会调 LLM 的节点都要
     先读 state.usage 合并自己的，否则浓缩/改写的 token 会被 generate 覆盖丢失。
@@ -281,7 +281,7 @@ def _query_chain(system_prompt: str, user_prompt: str,
     """查询理解链工厂（LCEL）：prompt | 轻模型（强制非流式）| 取文本+usage。
 
     浓缩/改写/仲裁共用这条装配线，四个不变量收拢一处：流式隔离、轻模型选择、
-    usage 取回、判定锁温（temperature 只由仲裁传入，批次九）——改公共行为只改这里。
+    usage 取回、判定锁温（temperature 只由仲裁传入）——改公共行为只改这里。
     函数内构建（每次调用新建）：设置读取与测试替换都走 make_llm 工厂，
     与检索层 lazy import 的隔离思路一致。
     bind(stream=False)：BaseChatModel 的显式短路（kwargs 里带 stream 优先判定）——
@@ -305,21 +305,21 @@ def _rewrite_chain():
     return _query_chain(REWRITE_SYSTEM_PROMPT, REWRITE_USER_PROMPT)
 
 def _arbiter_chain():
-    """检索质量仲裁链（批次八）：边缘带分数的可回答性判定（轻模型，1 次调用）。
+    """检索质量仲裁链：边缘带分数的可回答性判定（轻模型，1 次调用）。
 
-    批次九：temperature=0——判定可复现（gs-048 探针：默认温度下同一输入三次
+    temperature=0——判定可复现（gs-048 探针：默认温度下同一输入三次
     判定 [True, False, False]，评估尺子带采样噪声）。"""
     return _query_chain(ARBITER_SYSTEM_PROMPT, ARBITER_USER_PROMPT, temperature=0.0)
 
 def _arbiter_answerable(question: str, contexts: list[dict]) -> tuple[bool | None, dict | None]:
-    """边缘带仲裁（批次八）：这批检索切片能否回答该查询？
+    """边缘带仲裁：这批检索切片能否回答该查询？
 
     :param question: 检索意图（search_query——浓缩后的自包含形态，多轮指代已消解；
                      用它而不是用户原话，仲裁判的是"检索有没有找对东西"）
     :return: (verdict, usage_md)。verdict True=能回答/False=不能；None=调用或
-             解析失败（调用方回退批次七阈值判定——已知基线，不新造行为）。
+             解析失败（调用方回退阈值判定——已知基线，不新造行为）。
              usage_md 在响应解析失败时仍然返回（token 已烧，账不能丢）。
-    注入防线：检索内容渲染进提示词前过 sanitize_context（批次四原则延伸——
+    注入防线：检索内容渲染进提示词前过 sanitize_context（原则延伸——
     提示词渲染点即清洗点）；仲裁是内部判定不进生成链路，标记数不在此透出
     （generate 节点对 state 原始内容再清洗一次，计数口径不变）。
     """
@@ -346,7 +346,7 @@ def _arbiter_answerable(question: str, contexts: list[dict]) -> tuple[bool | Non
         return None, usage_md
 
 def _prepare_query(state: QAState) -> dict:
-    """查询理解第一跳（批次七）：多轮浓缩（指代消解），单轮直通零调用。
+    """查询理解第一跳：多轮浓缩（指代消解），单轮直通零调用。
 
     - history 非空且开关开 → LCEL 浓缩链（轻模型，1 次调用）：
       "第二点展开说说"这类指代追问按字面检索必然跑偏，先浓缩成独立检索式
@@ -381,22 +381,22 @@ def _log_weak(basis: str, hits: int, query: str) -> None:
                        "hits": hits, "query": (query or "")[:50]})
 
 def _grade(state: QAState) -> dict:
-    """检索质量评估（批次八：两级信号，ADR-005）。
+    """检索质量评估（两级信号，ADR-005）。
 
-    批次七诊断：max 精排分与"金块是否在场"几乎无关（在场最低 0.153 / 缺席最高
+    诊断：max 精排分与"金块是否在场"几乎无关（在场最低 0.153 / 缺席最高
     0.665，分数由域/语言/措辞主导）——任何单一阈值的假阳都压倒真弱（0.35 档
     实测 24:4）。改两级：
     - 快速通道（零 LLM）：
       空 → 弱（empty）；max ≥ GRADE_PASS_HIGH → 好（fast_pass）；
       max < GRADE_EDGE_LOW → 弱（fast_fail，深度噪声连仲裁都省）；
-      无分数（精排降级）→ 不判弱（no_score_fail_open，批次七 fail-open 契约不变）
-    - 边缘带 margin 快过（批次十三）：top1-top2 分差 ≥ GRADE_MARGIN_MIN → 好
-      （fast_pass_margin，零 LLM——仅在仲裁开启时生效，批次七复现档不受影响）
+      无分数（精排降级）→ 不判弱（no_score_fail_open，fail-open 契约不变）
+    - 边缘带 margin 快过：top1-top2 分差 ≥ GRADE_MARGIN_MIN → 好
+      （fast_pass_margin，零 LLM——仅在仲裁开启时生效，复现档不受影响）
     - 边缘带 → LLM 仲裁（这批切片能否回答；轻模型 1 次调用）；
-      仲裁失败回退批次七阈值语义（arbiter_error_fallback）——已知基线，不新造行为
-    - GRADE_ARBITER_ENABLED=False → 纯阈值判定（threshold，批次七行为，A/B 归因用）
-    开关关 → 不评估（kill switch = 批次六行为原样，信号也不产生）。
-    grade_basis 记录判定依据（批次八观测契约：为什么判弱不再靠猜）。
+      仲裁失败回退阈值语义（arbiter_error_fallback）——已知基线，不新造行为
+    - GRADE_ARBITER_ENABLED=False → 纯阈值判定（threshold，行为，A/B 归因用）
+    开关关 → 不评估（kill switch = 行为原样，信号也不产生）。
+    grade_basis 记录判定依据（观测契约：为什么判弱不再靠猜）。
     """
     if not settings.AGENTIC_REWRITE_ENABLED:
         return {"weak_retrieval": False, "grade_basis": ""}
@@ -419,11 +419,11 @@ def _grade(state: QAState) -> dict:
         if weak:
             _log_weak("threshold", len(contexts), state.get("search_query"))
         return {"weak_retrieval": weak, "grade_basis": "threshold"}
-    # ---- 批次十三（ADR-005 触发器 1 结案）：边缘带 margin 快过 ----
-    # top1-top2 分差大 = 检索拿得准的相对信号（绝对分数不可校准，批次七教训）。
+    # ---- （ADR-005 触发器 1 结案）：边缘带 margin 快过 ----
+    # top1-top2 分差大 = 检索拿得准的相对信号（绝对分数不可校准，教训）。
     # 阈值 0.10 由 62 条金标准离线重跑校准：快过 9 例三代存档逐例核对全部与
     # 现行为零结果差；gs-053（margin 0.078，改写真有收益）留在仲裁路径。
-    # 放在仲裁开关分支之后：GRADE_ARBITER_ENABLED=False 是批次七行为复现档，
+    # 放在仲裁开关分支之后：GRADE_ARBITER_ENABLED=False 是行为复现档，
     # margin 不参与（A/B 归因基线不被污染）。本地精排降级时分数尺度不同，
     # 阈值按 gte-rerank 校准（与既有带宽阈值同一局限，见 ADR-005 修订记录）。
     ranked = sorted(present, reverse=True)
@@ -457,9 +457,9 @@ def _route_after_grade(state: QAState) -> str:
     return "generate"
 
 def _rewrite(state: QAState) -> dict:
-    """补救改写（批次七）：弱检索时把查询术语化重写（同义扩展 + 去泛词），再检索一轮。
+    """补救改写：弱检索时把查询术语化重写（同义扩展 + 去泛词），再检索一轮。
 
-    攻批次六实测的三个短板：synonym 切片、跨语言 en 切片、全文通道泛词占坑。
+    攻实测的三个短板：synonym 切片、跨语言 en 切片、全文通道泛词占坑。
     改写失败 → 保留原查询再检索一轮（降级不阻断；轮次照常消耗）。
     """
     query = state.get("search_query") or state["question"]
@@ -488,12 +488,12 @@ def _generate(state: QAState, config: RunnableConfig) -> dict:
     提示词的 question 是用户原话（不是 search_query）——回答要对齐用户的问法；
     指代消解由提示词规则 6 在生成层兜底。
 
-    注入防线（批次四）：检索内容渲染进提示词前过机制层清洗——疑似指令片段
+    注入防线：检索内容渲染进提示词前过机制层清洗——疑似指令片段
     包上〔疑似指令片段：…〕标记（提示词规则 9 与之配对），片段数进图状态。
     清洗只作用于提示词文本；state["contexts"] 保持原始内容，sources 溯源
     展示的是文档原貌（显示层不是注入面）。
 
-    熔断快败（批次十九）：熔断开启期 ChatModel 实现抛 CircuitOpenError →
+    熔断快败：熔断开启期 ChatModel 实现抛 CircuitOpenError →
     落进既有 except 契约转 llm_error → api 层返回 degraded（带检索结果，
     秒级）。浓缩/改写/仲裁的调用方同样按各自既有降级分支快败，主链路不阻断。
     """
@@ -578,10 +578,10 @@ def _build_answer(state: QAState) -> dict:
 def build_graph():
     """构建并编译问答图。返回 CompiledGraph（invoke/stream 双接口）。
 
-    批次七：ADR-003 预留的条件边触发器按计划启用——grade 弱检索且额度未用完
+    ADR-003 预留的条件边触发器按计划启用——grade 弱检索且额度未用完
     时回环 retrieve（REWRITE_MAX_ROUNDS 有界），控制流仍在代码里，
     是受控 workflow 不是自由 agent 循环（升级自主工具序列另立 ADR）。
-    批次十八：六个节点统一经 _timed_node 包装——段级毫秒进 state["timings"]
+    六个节点统一经 _timed_node 包装——段级毫秒进 state["timings"]
     （执行过的节点键恒在；观测不改控制流，包装器零行为变更）。
     """
     g = StateGraph(QAState)
@@ -607,10 +607,10 @@ def ask(question: str, doc_name: str = "", top_k: int | None = None,
         allowed_groups: list[str] | None = None) -> QAState:
     """阻塞问答入口：graph.invoke 跑完整图，返回终态（/api/ask stream=false）。
 
-    allowed_groups（批次十一 ACL）：可见分组前缀白名单，None = 不过滤（默认，
+    allowed_groups（ACL）：可见分组前缀白名单，None = 不过滤（默认，
     评估 harness 与既有调用方的现行为）；api 层按调用方档位传入。
-    终态带 timings（批次十八）：执行过的节点段级毫秒累积，api 层并入响应。
-    llm_error 非空 = 降级（含熔断快败，批次十九：消息带"熔断"语义可辨识）。
+    终态带 timings：执行过的节点段级毫秒累积，api 层并入响应。
+    llm_error 非空 = 降级（含熔断快败，消息带"熔断"语义可辨识）。
     """
     graph = build_graph()
     result = graph.invoke({
@@ -646,16 +646,16 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
     真流式：LLM token 由 messages 模式从图内透出，到达即 yield。
     事件契约（api 层 SSE 客户端按此消费）：
       session   首个事件，带回 session_id（客户端续会话用）
-      rewrite   查询理解改写了检索式（批次七；source=condense|corrective，带改写后
+      rewrite   查询理解改写了检索式（source=condense|corrective，带改写后
                 的 query——客户端可忽略；排障与前端展示"已优化检索词"用）
       retrieved 检索完成，带 contexts——补救回环下可能出现多次，以最后一次为准
       delta     增量答案文本（顺序拼接即全量；只含生成节点 token，查询理解的
                 message 事件被节点过滤掉，不进答案流）
-      done      生成结束：全量 answer + sources + session_id + usage（批次二）
-                + injection_flagged（批次四）+ rewrites / weak_retrieval（批次七）
-                + grade_basis（批次八，判定依据可追溯）+ timings（批次十八段级毫秒）
-      error     失败（之后不再有事件；批次四起带 injection_flagged 供计数；
-                熔断开启期为秒级快败，detail 带"熔断"语义——批次十九）
+      done      生成结束：全量 answer + sources + session_id + usage
+                + injection_flagged+ rewrites / weak_retrieval
+                + grade_basis（判定依据可追溯）+ timings（段级毫秒）
+      error     失败（之后不再有事件；起带 injection_flagged 供计数；
+                熔断开启期为秒级快败，detail 带"熔断"语义——九）
     会话持久化与用量记账由 api 层在 done 事件后完成（agent 层不碰存储）。
     """
     top_k = top_k or settings.SEARCH_TOP_K
@@ -713,7 +713,7 @@ def ask_stream(question: str, doc_name: str = "", top_k: int | None = None,
             elif mode == "updates":
                 # 节点回传键均为契约字段（QAState），.get(键, 现值) 足够——
                 # 两个例外：generate 的 usage（None 表示本节点无更新，保留旧值）；
-                # timings（批次十八）：包装器回传的是 state 累计值——直接覆盖，
+                # timings：包装器回传的是 state 累计值——直接覆盖，
                 # 最后一个节点的累计即全图分段（再合并会把同一笔耗时加两遍）
                 for node_name, update in payload.items():
                     if "timings" in update:

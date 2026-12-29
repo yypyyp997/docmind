@@ -1,4 +1,4 @@
-/* DocMind 演示前端（批次二十六）：
+/* DocMind 演示前端：
    POST /api/ask stream=true，fetch + ReadableStream 手解 SSE（服务器推送事件）帧——
    EventSource（浏览器原生 SSE 客户端）只支持 GET，而 ask 是 POST 体，故手动解析。
    帧格式（api/main.py::_sse）：data: {json}\n\n，事件 type = session/retrieved/delta/done/error。

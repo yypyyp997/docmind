@@ -4,7 +4,7 @@
 - get_logger(name)：业务模块统一入口（logger 名自动带 docmind. 前缀）
 - setup_logging()：根 logger 配置；控制台按 LOG_FORMAT（console 人类可读 / json 生产），
   文件永远 JSONL（采集系统直接可解析，与控制台格式解耦）——任何 LOG_FORMAT 下都落盘
-- request_id 全链路（批次二）：api 中间件把请求 ID 写进 contextvars，
+- request_id 全链路：api 中间件把请求 ID 写进 contextvars，
   RequestIdFilter 注入每条日志记录；JSON 行自带 request_id 字段，控制台行带 [rid]
 - JSON 格式：ts / level / logger / msg / request_id / 额外字段——Loki/ELK 直接可解析
 - 幂等：重复调用不重复挂 handler
@@ -82,7 +82,7 @@ def setup_logging() -> None:
         ))
 
     # 落盘：jsonl 文件（永远 JSON 行——采集系统直接可解析，与控制台格式解耦），按天轮转。
-    # 批次二修正：此段原本缩进在 console 分支内，LOG_FORMAT=json 时文件 handler
+    # 修正：此段原本缩进在 console 分支内，LOG_FORMAT=json 时文件 handler
     # 根本不会挂上（落盘失效）——现在两种模式下都挂载，落实「文件永远 JSONL」的原设计意图
     Path(settings.LOG_DIR).mkdir(parents=True, exist_ok=True)
     file_handler = TimedRotatingFileHandler(

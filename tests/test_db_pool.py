@@ -1,4 +1,4 @@
-"""db.py 连接池单测（批次十四，ADR-010）：借还语义、并发锤、上限与超时、kill switch。
+"""db.py 连接池单测（ADR-010）：借还语义、并发锤、上限与超时、kill switch。
 
 真实测试库（ENV=test → docmind_test）；凡改池参数的用例必须先 _reset_pool()
 （池单例惰性创建，参数只对新建的池生效）。

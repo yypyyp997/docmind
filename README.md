@@ -1,98 +1,166 @@
 # DocMind · 企业文档智能问答
+
 [![CI](https://github.com/yypyyp997/docmind/actions/workflows/ci.yml/badge.svg)](https://github.com/yypyyp997/docmind/actions/workflows/ci.yml)
 
-面向企业文档场景的 RAG + Agent 智能问答系统：多格式文档解析 → 结构感知切分 → 向量检索（pgvector）→ 重排 → 引用溯源回答，检索侧分组权限（public/team/restricted 档位 ACL，见 ADR-008）、会话归属校验（跨钥匙续会话拒绝，见 ADR-009），数据面企业化：PG 连接池（并发下连接复用与封顶）与流式断开止损记账（见 ADR-010）。
+面向企业文档场景的 RAG（检索增强生成）智能问答系统：多格式文档解析 → 结构感知切分 → 混合检索（向量 + 全文）→ 精排重排 → 引用溯源回答。数据面企业化——分组权限（public / team / restricted 三档 ACL，见 ADR-008）、会话归属校验（跨钥匙续会话拒绝，见 ADR-009）、PG 连接池与流式断开止损（见 ADR-010）；质量面评估驱动——62 条黄金集固定口径回归、RAGAS 学术框架对照、每项关键选型一份 ADR（架构决策记录）。
 
-技术栈：LangGraph · PostgreSQL + pgvector · Redis（后期） · DashScope（qwen-max / text-embedding-v4 / gte-rerank）· MCP（后期） · Docker
+**核心数字**（均有存档可查，出处见「评估」与 `docs/adr/`）：
 
-> 前作：[fitness_rag_agent](https://github.com/yypyyp997/fitness_rag_agent)（健身领域 RAG/Agent，22 条踩坑复盘）。本项目沿用其验证过的工程方法论（编排分层 / 降级防线 / 评估驱动 / 提示词防注入），在文档领域从零落地企业级技术栈。
+| 维度 | 数字 | 出处 |
+|---|---|---|
+| 测试基线 | 331 passed + 1 skipped（约 28s） | `pytest`，测试钉 mock 档零外部依赖 |
+| 检索质量 | rerank 口径 hit@3 = 0.92、MRR = 0.79（62 条黄金集） | `evaluation/results/` 存档 |
+| 尺子可信度 | 自研指标与 RAGAS 方向一致率 95.2% | ADR-013 |
+| 容量基线 | 云端 search 40.8 req/s @ p50 926ms；本地 5.3 req/s @ p50 6.0s | ADR-016 / ADR-020 |
+| 灾备恢复 | 真删主库全链路重建 44s | ADR-018 演练实测 |
+| 通道可切换 | 生成 / 嵌入 / 精排三通道各自云端 ↔ 本地一行切换 | ADR-020 |
 
-## 已知局限（Phase 1，诚实记录）
-- MD/PDF 解析不处理围栏代码块：代码块内的 # 行会被误判为标题（计划：解析器加围栏状态开关）
-- PDF 表格提取为退化文本：pypdf 基础提取无法保留表格结构（升级项：pdfplumber；首版接受）
-- 扫描件/图片型 PDF 无文本层：直接抛 ParsingError（多模态方案在 Phase 6）
-- DOCX 表格内容静默丢失：doc.paragraphs 不含表格（Phase 2 前补充 tables 处理）
-- 中文样式名兼容性：仅适配 "Heading N"/"标题 N"/"Title" 三种样式名，其他样式视为正文
-- MCP 宿主兼容性：AutoClaw 面板显示 offline（宿主适配问题），但 server 经官方 mcp SDK 客户端全协议验证通过（握手/发现/调用全通）；Claude Desktop 接入待测
-- 测试库隔离：新建数据库需手动启用 pgvector 扩展（CREATE EXTENSION vector）——计划并入 init_tables 自动化
-- 检索单元为章节内片段（标题分章、超长章节再切段带 overlap）：小节检索单元（整章节为检索单位）评估后明确不做——长章节嵌入稀释风险 + 全量重嵌与十三批基线重置成本，目标面实测仅 14/72 且部分为排名墙已定档；如需补救，候选为检索后小节聚合扩展（不动切分/不重嵌，见 ADR-005 修订记录）
+技术栈：LangGraph · PostgreSQL + pgvector · Redis · FastAPI · DashScope（云端通道）· Ollama + bge 系列模型（本地通道）· MCP · Docker
 
-## 路线图
-- [x] Phase 0 骨架与立项
-- [x] Phase 1 文档解析层（PDF/DOCX/MD：文本+标题层级；表格为已知边界）
-- [x] Phase 2 切分 / pgvector 入库（存储层+向量列；pgvector 语义检索已通）
-- [x] Phase 3 检索层（语义检索 + metadata filter；LangGraph 问答编排待接）
-- [x] Phase 4 rerank 两阶段（gte-rerank；对照评估首轮 80%/80% 打平——小库天花板，已记录）
-- [x] Phase 5 Redis（缓存 / 限流 / 计数器 + 静默降级保护）
-- [ ] Phase 6 多模态扩展（图片描述 / ASR 音频）
-- [x] Phase 7 MCP 工具进程化（三工具 + 客户端全协议验证）
-- [x] Phase 8 RAGAS 对照评估（批次十七，ADR-013：方向一致率 95.2%）
+> 前作：[fitness_rag_agent](https://github.com/yypyyp997/fitness_rag_agent)（健身领域 RAG / Agent，22 条踩坑复盘）。本项目沿用其验证过的工程方法论（编排分层 / 降级防线 / 评估驱动 / 提示词防注入），在文档领域从零落地企业级技术栈。
 
-## 设计决策（ADR）
-见 [docs/adr/](docs/adr/) —— 每个关键选型一份决策记录（背景 / 决策 / 代价）。
+## 演示
 
-## 快速开始（解析层已可用）
-```python
-from ingest.factory import get_parser
-
-blocks = get_parser("sample_docs/手册.pdf").parse("sample_docs/手册.pdf")
-for b in blocks:
-    print(f"[{b.kind}] {b.doc_name} p{b.page}: {b.content[:50]}...")
+```powershell
+# 部署后浏览器打开（TLS 自签证书：点「高级 → 继续访问」）
+https://localhost:8443/app/     # 本机调试面 http://127.0.0.1:8001/app/
 ```
-完整链路已可用：**演示前端** `https://localhost:8443/app/`（本机调试面 `http://127.0.0.1:8001/app/`；首次输入 API Key，选型见 ADR-021）——流式回答 + 引用来源 + 分段耗时全可视化；API 形态见下方运维节的认证与端点说明。
+
+演示页能力：流式回答（SSE 逐字输出）、引用来源折叠面板、分段耗时条形图（查询向量化 / 检索 / 精排 / 生成各段毫秒）、三通道档位徽标。多轮追问基于会话续接（`session_id`），指代消解按分层规则处理（内容锚定优先于笼统时序，见 ADR-021）。
+
+## 架构总览
+
+```mermaid
+flowchart LR
+    C[浏览器演示页 / curl] --> X[Caddy TLS 反代 8443<br/>+ 本机调试面 8001]
+    X --> A[FastAPI<br/>认证 / 限流 / 缓存 / 熔断]
+
+    subgraph P[检索编排 LangGraph]
+        Q[查询浓缩<br/>多轮指代消解] --> H[混合召回<br/>向量 + 全文融合]
+        H --> R[精排重排<br/>cross-encoder]
+        R --> G[质量仲裁<br/>弱检索判定]
+        G --> AN[生成<br/>引用溯源 + 防注入]
+    end
+
+    A --> P
+    P --> PG[(PostgreSQL + pgvector<br/>chunks / 文档 / 会话)]
+    P --> RD[(Redis<br/>缓存 / 计数 / 限流)]
+    P -.模型通道.-> M[生成 / 嵌入 / 精排<br/>云端 DashScope 或<br/>本地 Ollama + bge 系列]
+```
+
+- **编排层**（`agent/graph.py`）：LangGraph 状态图，节点 = 查询浓缩 / 混合召回 / 精排 / 仲裁 / 生成；控制流归属代码而非模型自由循环，agent 化挂升级触发器（ADR-003）；
+- **检索层**（`retrieval/`）：两阶段——召回 20（pgvector 语义 + jieba 全文融合）→ cross-encoder 精排 10；精排引擎三态（api / local / auto 降级链）工厂收口（ADR-006 / ADR-020）；
+- **存储层**（`storage/`）：PG 连接池（借用超时 + 封顶，ADR-010）、Redis 缓存与限流（静默降级保护）、会话归属校验（ADR-009）；
+- **模型通道**（`agent/chat_models.py` / `storage/embedder.py` / `retrieval/rerank_provider.py`）：生成、嵌入、精排三通道各自「统一接口 → 云端 / 本地实现 → 工厂收口」，`.env` 一行切档；嵌入通道带空间戳防线（切通道不重嵌入 = 显式 503 拒答，杜绝静默劣化）。
+
+## 快速开始
+
+前置：Python 3.11+、Docker Desktop；（可选，切本地通道）Ollama + NVIDIA GPU。
+
+```powershell
+# 1. 环境
+git clone https://github.com/yypyyp997/docmind.git
+cd docmind
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+
+# 2. 配置（参照 .env 分区注释；密钥 / 数据库 / Redis / 限流五区）
+Copy-Item ENV_模板.env .env    # 填入 DASHSCOPE_API_KEY 等必填项
+
+# 3. 起容器（PG + Redis + api + Caddy）
+docker compose up -d --build
+
+# 4. 语料入库（docs/kb 208 文件；本地嵌入通道首次下载权重走国内镜像站）
+$env:HF_ENDPOINT = "https://hf-mirror.com"
+.venv\Scripts\python.exe scripts\ingest_docs.py --yes
+
+# 5. 测试与评估
+.venv\Scripts\python.exe -m pytest -q                                        # 331 passed + 1 skipped
+.venv\Scripts\python.exe evaluation\golden_eval.py --mode both --tag first   # 检索回归存档
+```
+
+模型通道默认全云端（`cloud / cloud / api`）；切本地见「运维 → 模型通道本地化」。
 
 ## 评估
-见 [evaluation/](evaluation/) —— 评估驱动迭代，每期基线对照。三层尺子：
-- 检索层：golden_eval（recall@k / MRR / 小节双口径，黄金集 62 条固定口径）
-- 忠实度：faithfulness（自研整体判定，日常用）+ ragas_eval（RAGAS 逐断言版对照，外部效度基准；ADR-013：方向一致率 95.2%，拒答场景自研更合理）
-- 端到端：agentic_eval（真实链路 ask() + 检索命中 + 忠实度两腿健康率）
+
+三层尺子，评估驱动迭代（方法论见 ADR-002），工具在 [evaluation/](evaluation/)：
+
+- **检索层**：`golden_eval.py`——62 条黄金集固定查询口径（跨版本可比），双管线（vector / rerank）对照，recall@k / MRR / 小节级双口径，逐例与汇总存档 `evaluation/results/`；
+- **忠实度**：`faithfulness.py`（自研整体判定，日常用）+ `ragas_eval.py`（RAGAS 逐断言对照，外部效度基准；两者方向一致率 95.2%，拒答场景自研口径更合理——ADR-013）；
+- **端到端**：`agentic_eval.py`——真实链路问答 + 检索命中 + 忠实度两腿健康率。
+
+CI（持续集成）：每次 push 自动跑 pytest 门禁（`.github/workflows/ci.yml`，PG / Redis 服务容器 + mock 档，全程零密钥），构建门禁先行验证镜像可构建。分数退化信号以存档对照为准（偏离 > 0.02 回本地核实）。
 
 ## 运维
-数据备份与恢复见 ADR-011（备份即演练：每份备份落盘即自动恢复到临时库逐表对账，清单记 SHA-256 与演练状态）：
-- 备份：`python scripts/backup_db.py`（pg_dump 自定义格式 + manifest 清单 + 语料 docs/kb 同刻打包 + GFS 分代保留 日7/周4/月2；`--list` 查库存）
-- 恢复：`python scripts/restore_db.py backups/<文件>.dump`（先验清单 SHA-256，恢复到临时验证库，行数+内容指纹逐表对账，通过后自动清理）
-- 覆盖本尊库：`python scripts/restore_db.py backups/<文件>.dump --target docmind --yes`（双确认；覆盖前自动备份当前状态作安全网；需先停 API 容器）
 
-慢查询监控见 ADR-012（pg_stat_statements 账本 + 500ms 慢查询日志，双层互补）：
-- 报告：`python scripts/slow_queries.py`（总览 + 三榜：累计/平均/频次，行尾标注 慢/溢/IO；`--reset` 开新测量窗口）
-- 注意：统计数据在库内存，容器重启即清零——要留档在清零/重启前把报告落文件
+### 备份与恢复（ADR-011）
 
-段级耗时观测见 ADR-014（进程内分段，补齐 端到端 bench_load ↔ SQL 层 slow_queries 的中间层）：
-- /api/ask 与 /api/search 响应体（SSE 在 done 事件）带 `timings` 字段：检索/精排/生成/向量化各段毫秒，缺键 = 该段未执行；每次问答落一条 ask_segments 日志
-- 压测汇总：`python scripts/bench_load.py --mode ask --levels 1,2 --n 6 --gap-seconds 62` 每档并发输出段级 p50/p95
+- 备份：`python scripts/backup_db.py`——pg_dump 自定义格式 + manifest 清单记 SHA-256 + 语料同刻打包 + GFS 分代保留（日 7 / 周 4 / 月 2；`--list` 查库存）。**备份即演练**：每份备份落盘即自动恢复到临时库逐表对账；
+- 恢复：`python scripts/restore_db.py backups/<文件>.dump`（先验清单、恢复到临时验证库逐表对账、通过后自动清理）；覆盖本尊库加 `--target docmind --yes`（双确认；覆盖前自动备份当前状态作安全网）；
+- 自动化：任务计划每日 03:30 跑 `scripts/backup_daily.ps1`（失败弹系统通知，状态看 `logs/backup_last_status.txt`）。
 
-LLM（大语言模型）供应商熔断见 ADR-015（连续瞬时失败快败 + 冷却半开探测，故障期秒级降级，不再分钟级白等）：
-- 生成熔断：JSON（文本数据交换格式）形态 → status=degraded 带检索结果（秒级）；SSE（服务器推送事件）形态 → error 事件（秒级）
-- 向量化失败：显式 503 状态码 + embed_degraded 计数（不再 500 裸栈）
-- 观测：`/health/deep` 的 `llm_breaker` 字段（三态 / 连续失败数 / 冷却剩余秒）；`/api/stats` 增 llm_breaker_open / llm_breaker_rejected / embed_degraded 三计数
-- 参数（.env 可调，动态生效）：LLM_BREAKER_ENABLED（kill switch）/ LLM_BREAKER_FAILURE_THRESHOLD（默认 5）/ LLM_BREAKER_COOLDOWN_SECONDS（默认 60）
+### 监控（ADR-012 / ADR-014）
 
-容量基线见 ADR-016（v3 压测实测 + 服务端逐档对账，数字为准不靠推断）：
-- 安全运营区：≤16 并发零退化（search p95≤1.1s / ask p95≤4.2s）；17-64 软退化零错误；本地结构顶 = 单进程同步端点 + AnyIO 线程池 40，外部顶 = 供应商嵌入配额（search L64 实证 4×503 被熔断体系吸收）
-- 负载基准：`python scripts/bench_load.py --mode ask --levels 1,4,8,16 --n 32 --probe --gap-seconds 62 --out auto`（高档位先放大限流，测完还原；`--probe` 顺带记录池排队与熔断快照；高档位数字必须带服务端对账读——工具自身曾是瓶颈的教训见 ADR-016）
-- 升级触发器：吞吐贴平台 / embed_degraded 常态化 / 池排队常态 / p95 超预算 → 各自动作见 ADR-016（配置不预先调）
+- 慢查询：`python scripts/slow_queries.py`（pg_stat_statements 总览 + 三榜：累计 / 平均 / 频次）；库与容器资源巡检：`python scripts/db_health.py --out`（七段体检 + 五条红线，退出码可接告警，能发现防线被拆）；
+- 段级耗时：`/api/ask` 与 `/api/search` 响应带 `timings`（检索 / 精排 / 生成 / 向量化各段毫秒，缺键 = 该段未执行），演示页直接可视化；压测汇总 `python scripts/bench_load.py --mode ask --levels 1,2 --n 6 --gap-seconds 62`。
 
-网络边界与 TLS（传输层安全）入口见 ADR-017 卡1（批次二十一）：
-- 四端口（PG/Redis/API/Caddy）只绑 127.0.0.1；Redis（内存键值数据库）密码来自 .env 的 REDIS_PASSWORD（未设置拒启动）；宿主机直连串一律写 127.0.0.1——写 localhost 会先试 IPv6（第六版互联网协议）被静默丢包（实测 8s vs 0.03s，ADR-017 教训 2）
-- TLS 入口 `https://localhost:8443`（Caddy tls internal 自签；真域名部署=改 docker/Caddyfile 一行）；8001 为本机调试面，公网部署删除
-- Redis 持久化（卡2）：appendonly 每秒刷盘（最多丢 1 秒写入）+ 具名卷 redis_data
-- 备份自动化（卡3）：任务计划每日 03:30 跑 `scripts/backup_daily.ps1`（日志 `logs/backup_daily.log`、最近结果 `logs/backup_last_status.txt`、失败弹系统通知）；手动立即备份也跑它
-- 镜像版本化（卡4）：运行版本由 .env 的 API_IMAGE_TAG（git 短哈希）决定——部署 `powershell -File scripts\deploy.ps1`；回滚 `powershell -File scripts\rollback.ps1`（无参数回上一版，`-Target <哈希>` 指定；秒级不重新构建）；CI 增 image 构建门禁作业（只构建不推送）
+### 可用性防线（ADR-015 / ADR-017 / ADR-019）
 
-灾备演练见 ADR-018（批次二十二）：
-- 演练剧本：`python scripts/drill_disaster_recovery.py --confirm-gone`（七阶段全链路；--confirm-gone 授权真删主库，api 必须先停）；季度跑一次
-- 恢复：临时验证库 `python scripts/restore_db.py backups/<文件>.dump`；覆盖本尊 `--target docmind --yes`（先停 api；源库已不存在时自动跳过安全网——灾难分支见 ADR-018 教训 1）
-- 演练实测（2026-12-24）：44s 全链路七阶段全 PASS（32.5MB dump + 语料 208 文件逐字节一致 + 重建 34.1s）
+- **LLM 供应商熔断**：连续瞬时失败快败 + 冷却半开探测，故障期秒级降级（JSON 形态 status=degraded 带检索结果 / SSE 形态 error 事件）；向量化失败显式 503 + 计数；观测 `/health/deep` 与 `/api/stats`；
+- **网络边界**：四端口（PG / Redis / API / Caddy）只绑 `127.0.0.1`，TLS 唯一入口 8443（Caddy tls internal 自签，真域名改 Caddyfile 一行），Redis 强制密码（未设置拒启动），宿主机直连一律写 `127.0.0.1`——写 `localhost` 会先试 IPv6 被静默丢包（实测 8s vs 0.03s）；
+- **数据库防线**：服务端超时三件套（单语句 30s / 挂死事务回收 60s / 锁等待 5s）+ 四容器内存限额 + 慢查询自杀线——OOM 只死自己不陪葬；
+- **镜像版本化**：运行版本 = `.env` 的 `API_IMAGE_TAG`（git 短哈希）——`scripts/deploy.ps1` 部署、`scripts/rollback.ps1` 秒级回滚（镜像在盘直接切，不重新构建）。
 
-数据库稳定性防线见 ADR-019（批次二十三）：
-- 服务端超时三件套（statement_timeout（单条语句超时）30s / 挂死事务回收 60s / 锁等待 5s）compose（容器编排）装配；容器内存限额四容器全配——OOM（内存溢出）只死自己不陪葬
-- 资源巡检：`python scripts/db_health.py --out`（七段体检 + 五条红线，退出码可接告警；能发现防线被拆）
-- 与慢查询监控（ADR-012）分工：slow_queries 管语句健康，db_health 管库与容器健康
+### 灾备演练（ADR-018）
 
-模型通道本地化见 ADR-020（批次二十五，欠费事故驱动的灾备能力）：
-- 三通道开关在 `.env` 第一区（切档速查）：全云端 `cloud/cloud/api`；全本地 `local/local/local`（当前）；只切生成 = 改 `LLM_PROVIDER` 一行。改完生效：`docker compose up -d --force-recreate api`
-- **嵌入切档必须全量重嵌入**（空间戳防线，失配 = 503 带指引）：`python scripts/ingest_docs.py --rebuild --yes`
-- 模型下载一律走国内镜像站：容器 compose 已设 `HF_ENDPOINT`（HuggingFace 端点镜像）；宿主机 `setx HF_ENDPOINT "https://hf-mirror.com"`（对新终端生效）——官方源大文件传输会卡死（教训 1）
-- GPU（图形处理器）档显存账本（实测）：qwen3:8b 6.4GB + 嵌入 1.3GB + 精排 1.1GB ≈ 8.8GB / 16GB；api 容器 `mem_limit: 4g` 防 CUDA 回退 CPU 时 OOM（内存溢出）
-- 容量基线变化：本地通道 search 吞吐 5.3 req/s（p50 6.0s，单卡 GPU 推理串行化排队）vs 云端 40.8 req/s（ADR-016）；故障形态从 503 快败变为慢而不败；个位数并发负载够用，升级触发器见 ADR-020
-- 评估与冒烟判读三防：响应缓存 TTL（存活时间）600s 内「秒回」= 缓存命中；首次请求长等待 = 模型冷加载（非挂死，看 timings 段级）；长跑前 `powercfg /change standby-timeout-ac 0` 防睡眠中断
+`python scripts/drill_disaster_recovery.py --confirm-gone`——七阶段全链路（授权真删主库 → 重建 → 逐字节对账），实测 44s 全绿；季度跑一次。
+
+### 模型通道本地化（ADR-020）
+
+- 三通道开关在 `.env` 第一区（切档速查注释）：全云端 `cloud / cloud / api`；全本地 `local / local / local`；只切生成 = 改 `LLM_PROVIDER` 一行，改完 `docker compose up -d --force-recreate api`；
+- **嵌入切档必须全量重嵌入**（空间戳防线，失配 = 503 带指引）：`python scripts/ingest_docs.py --rebuild --yes`；
+- 模型下载一律走国内镜像站：容器 compose 已设 `HF_ENDPOINT`，宿主机 `setx HF_ENDPOINT "https://hf-mirror.com"`（官方源大文件传输会卡死）；
+- 本地档显存账本（实测）：qwen3:8b 6.4GB + 嵌入 1.3GB + 精排 1.1GB ≈ 8.8GB / 16GB；api 容器内存限额 4g 防 CUDA 回退 CPU 时 OOM；
+- 容量语义变化：云端 40.8 req/s（过载 503 快败、熔断接住）→ 本地 5.3 req/s（过载排队慢答不失败），个位数并发负载够用；升级触发器（单通道回云 / 推理加速 / judge 可配置化）见 ADR-020。
+
+## 设计决策
+
+关键选型一份 ADR 一条记录（背景 / 备选 / 决策 / 取舍 / 验证 / 升级触发器），全量 22 份见 [docs/adr/](docs/adr/)（附索引与状态表）。精选：
+
+| ADR | 主题 | 一句话结论 |
+|---|---|---|
+| [002](docs/adr/002-evaluation-design.md) | 评估设计 | 评估先行：黄金集 + 三层尺子，每期基线对照 |
+| [003](docs/adr/003-orchestration-shape.md) | 编排形态 | workflow 起步，控制流归代码，agent 化挂触发器 |
+| [005](docs/adr/005-retrieval-quality-arbitration.md) | 检索质量仲裁 | 边缘带分数可回答性判定，弱检索显式暴露不硬答 |
+| [006](docs/adr/006-rerank-engine-degradation.md) | 精排引擎降级 | 三态工厂 + auto 降级链，引擎可换尺不换 |
+| [008](docs/adr/008-retrieval-acl.md) | 检索 ACL | 三档分组权限 + 透传 + 缓存键带档位段 |
+| [010](docs/adr/010-connection-pool-and-concurrency.md) | 连接池与并发 | 池借用超时 + 容量标定，配置不靠猜 |
+| [013](docs/adr/013-ragas-comparison.md) | RAGAS 对照 | 自研尺子与学术框架 95.2% 方向一致 |
+| [016](docs/adr/016-capacity-baseline.md) | 容量基线 | 安全运营区 / 软退化区 / 结构顶 / 外部顶，全部实测 |
+| [018](docs/adr/018-disaster-recovery-drill.md) | 灾备演练 | 真删主库七阶段全链路演练，44s 恢复 |
+| [020](docs/adr/020-model-channel-localization.md) | 模型通道本地化 | 三通道工厂 + 空间戳防线 + 本地容量基线 |
+
+## 已知局限（诚实记录）
+
+- MD / PDF 解析不处理围栏代码块：代码块内的 `#` 行会被误判为标题（候选方案：解析器加围栏状态开关）；
+- PDF 表格提取为退化文本：pypdf 基础提取不保留表格结构（升级项 pdfplumber，首版接受）；
+- 扫描件 / 图片型 PDF 无文本层：直接抛 ParsingError（多模态方案暂缓，语料暂无此类内容）；
+- DOCX 表格内容静默丢失：`doc.paragraphs` 不含表格（候选：tables 处理补齐）；
+- 中文样式名兼容性：仅适配 "Heading N" / "标题 N" / "Title" 三种样式名，其他视为正文；
+- MCP 宿主兼容性：部分宿主面板显示 offline（宿主适配问题），但 server 经官方 mcp SDK 客户端全协议验证通过（握手 / 发现 / 调用全通）；
+- 检索单元为章节内片段（标题分章、超长章节再切段带 overlap）：小节级检索单元评估后明确不做——长章节嵌入稀释风险 + 全量重嵌成本，目标面实测仅 14/72 且部分为排名墙已定档；如需补救，候选为检索后小节聚合扩展（不动切分不重嵌，见 ADR-005 修订记录）；
+- 演示页认证为 API Key 输入 + localStorage（浏览器本地存储，演示形态），公网多用户需换登录态。
+
+## 路线图
+
+- [x] 文档解析层（PDF / DOCX / MD：文本 + 标题层级；表格为已知边界）
+- [x] 切分与入库（存储层 + pgvector 语义检索）
+- [x] 检索层（混合检索 + metadata filter + 查询理解）
+- [x] 精排两阶段（对照评估首轮打平——小库天花板，已记录）
+- [x] Redis（缓存 / 限流 / 计数器 + 静默降级保护）
+- [x] MCP 工具进程化（三工具 + 客户端全协议验证）
+- [x] RAGAS 对照评估（方向一致率 95.2%）
+- [x] 生产加固与灾备（网络边界 / 备份自动化 / 镜像版本化 / 灾备演练 / 数据库防线）
+- [x] 模型通道本地化（三通道可切 + 空间戳防线 + 本地容量基线）
+- [x] 演示前端（原生单页 + 流式可视化 + 分段耗时面板）
+- [ ] 多模态扩展（图片描述 / 语音——触发器驱动，语料出现该类内容再立项）

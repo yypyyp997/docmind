@@ -3,14 +3,14 @@
 日期：2026-12-07 ｜ 状态：已接受（修订 004 决策 3 与决策 6）
 
 ## 背景
-批次七评估（72 例同模型 A/B，recall@3 0.833→0.861）兑现了主攻切片，同时暴露三处
+评估（72 例同模型 A/B，recall@3 0.833→0.861）兑现了主攻切片，同时暴露三处
 系统性问题：
 
 1. **弱检索触发率 53%**（28/72 例触发补救）——逐例归因：28 例里 22 例金块其实
    已在 top3，只是精排分低于阈值（改写对它们无害但纯浪费，gs-041 类还会误伤）。
 2. **绝对分数信号失效**：对 72 条最终查询离线重跑精排，金块在场的 max 分最低
    0.153、缺席的最高 0.665——分数由域/语言/措辞主导，与"金块是否在场"几乎无关；
-   阈值扫描 0.20→0.40 全段假阳:真弱 18:3 → 24:4 → 30:7，无一档可用。批次六的
+   阈值扫描 0.20→0.40 全段假阳:真弱 18:3 → 24:4 → 30:7，无一档可用。的
    校准（金块 0.63 vs 噪声 0.19-0.30）在浓缩/改写后的查询分布上失效，调参无解。
 3. **跨轮合并错配**：gs-069 二轮 rank3 的金块被一轮高分噪声按"分数取优"挤出
    （同文档两 chunk 占走 2 席）——rerank_score 是查询条件量，跨查询比大小无效。
@@ -24,10 +24,10 @@ d. 全量 LLM grade（每轮检索都判一次）
 ## 决策
 1. **grade 两级信号（选 c）**：快速通道零 LLM——空 → 弱（empty）；max ≥
    GRADE_PASS_HIGH(0.5) → 好（fast_pass）；max < GRADE_EDGE_LOW(0.10) → 弱
-   （fast_fail）；无精排分 → 不判弱（no_score_fail_open，批次七 fail-open 契约不变）。
+   （fast_fail）；无精排分 → 不判弱（no_score_fail_open，fail-open 契约不变）。
    边缘带 → 1 次轻模型仲裁（"这批切片能否回答该查询"，REWRITE_MODEL，经
    _query_chain 统一流式隔离/轻模型/记账），GRADE_ARBITER_ENABLED 独立开关
-   （关 = 批次七纯阈值行为，A/B 归因用）。仲裁失败回退批次七阈值语义
+   （关 = 纯阈值行为，A/B 归因用）。仲裁失败回退阈值语义
    （arbiter_error_fallback）——已知基线，不新造行为。
 2. **grade_basis 全链路透出**（empty/fast_pass/fast_fail/threshold/arbiter:answerable/
    arbiter:insufficient/arbiter_error_fallback/no_score_fail_open）：JSON 响应、
@@ -40,7 +40,7 @@ d. 全量 LLM grade（每轮检索都判一次）
    改写在 grade 层就不该发生；两层各管各的失效面。
 4. **仲裁输入与防线**：仲裁判定的 question 用 search_query（浓缩后的自包含
    检索意图，多轮指代已消解——判"检索有没有找对东西"）；检索内容渲染进仲裁
-   提示词前过 sanitize_context（批次四原则延伸：提示词渲染点即清洗点）。
+   提示词前过 sanitize_context（原则延伸：提示词渲染点即清洗点）。
 5. **评估口径补齐**：agentic_eval 逐例存档新增 rerank_scores（与 ranked_docs
    对位）与 grade_basis 分布，汇总自动出决策分布——复盘不再依赖手写脚本。
 
@@ -63,18 +63,18 @@ d. 全量 LLM grade（每轮检索都判一次）
 ## 验证记录（2026-12-08，72 例同模型 A/B，ADR-005 交付后）
 - 全部验收线达标：recall@3 0.833→0.882（目标 0.87-0.89）；weak 残差 28→6
   （触发率 8.3%，目标 ≤20%）；MRR 0.817 持平；两腿健康 0.806→0.861。
-- 同模型对照批次七 after：recall@3 0.861→0.882、faithful 0.917→0.986、
+- 同模型对照（after 评估）：recall@3 0.861→0.882、faithful 0.917→0.986、
   weak 28→6、rewrites 48→28，recall@3 零退化。
 - grade_basis 终态分布：fast_pass 24 / arbiter:answerable 42 / arbiter:insufficient 6；
   仲裁全程零 fallback（异常回退契约未被触发）。
 - 残差如实记录：gs-041 仲裁误判（金块 rank3 在场判“不能回答”→改写挤出，
-  批次七同病未治愈）；weak 6 例中 4 例假阳。仲裁错误率 ~4-5/72 vs 阈值时代
+  同病未治愈）；weak 6 例中 4 例假阳。仲裁错误率 ~4-5/72 vs 阈值时代
   24/28——LLM 会错，但比绝对阈值好一个量级。
-- golden 62 例与批次七存档逐例一致（含 MRR）——检索层零回归。
+- golden 62 例与存档逐例一致（含 MRR）——检索层零回归。
 - 注：faithful 两臂同为 0.986 是 judge 元陈述豁免对两臂同时生效（同尺子）；
   kill switch 臂 0.931→0.986 的提升全部来自尺子修复而非链路收益。
 
-## 修订记录（批次九，2026-12-08：判定可复现性 + 残差重新定档）
+## 修订记录（2026-12-08：判定可复现性 + 残差重新定档）
 
 **诊断：原“仲裁假阴治理”的三个技术假设全部被离线探针推翻。**
 1. context 截断假设：62 条单轮 round-1 仲裁现场全量重建，长度 602-2045 字符，
@@ -90,7 +90,7 @@ d. 全量 LLM grade（每轮检索都判一次）
 决策：判定类 LLM 调用锁 temperature=0——仲裁链（agent.graph._arbiter_chain）
 与 faithfulness judge（evaluation/faithfulness.py）两处；生成类（浓缩/改写/问答）
 保持端点默认——采样策略分层，不给检索链路引入新变量。评估口径影响：judge
-温度变更属尺子变更，批次九 before/after 两臂均在新尺子下重跑。
+温度变更属尺子变更，before/after 两臂均在新尺子下重跑。
 
 **真根因二：weak“假阳 4 例”重新定档——doc 级标注与 chunk 级充分性错配。**
 逐例 round-1 现场归因（金块内容实读）：
@@ -106,11 +106,11 @@ d. 全量 LLM grade（每轮检索都判一次）
 
 **升级触发器更新**：触发器 2（仲裁判定准确率不佳→换提示词）经探针证伪——
 判定错误的主因是标注粒度与采样噪声，不是提示词；gs-041 定档接受。
-批次十候选：section 级金标准标注 + doc/section 双口径指标 > 同文档定向补救
+候选：section 级金标准标注 + doc/section 双口径指标 > 同文档定向补救
 （判弱但金文档在场→同文档换小节重检索，攻 gs-016/019 型）> margin 相对信号
 （触发器 1 继续保留）。
 
-**批次九验证记录（2026-12-08 晚，两臂同模型 qwen3.7-plus，新尺子 judge temp=0）**
+**验证记录（2026-12-08 晚，两臂同模型 qwen3.7-plus，新尺子 judge temp=0）**
 - 复现性验收 PASS：5 个边缘带案例（gs-041/016/019/028/013）× 3 次仲裁重放，
   判定 3/3 全一致（锁温前 gs-048 同输入三次 [True, False, False]）。
 - 四线全过（after vs before 同尺子）：recall@3 0.833→0.868、MRR 0.771→0.817、
@@ -128,7 +128,7 @@ d. 全量 LLM grade（每轮检索都判一次）
   浓缩/改写未锁温的采样运气成分，单例翻转不作跨轮可比依据）、
   gs-048 内容等效、gs-070 排名墙。
 
-## 修订记录（批次十三，2026-12-10：margin 相对信号快过——升级触发器 1 结案）
+## 修订记录（2026-12-10：margin 相对信号快过——升级触发器 1 结案）
 
 **数据前提（触发器 1 的验证）：62 条单轮金标准离线重跑精排（round-1 干净分数，无改写污染）。**
 边缘带 42/62 例，margin（top1-top2 分差）确有可分性：margin ≥ 0.10 的 9 例中 8 例金块
@@ -141,8 +141,8 @@ margin 最高 0.167。反例定阈值：gs-053 margin 0.078 距 0.08 仅 0.002�
 **决策（grade 节点，三件事）：**
 1. 边缘带内且 ≥2 个分数时，top1-top2 ≥ GRADE_MARGIN_MIN(0.10) → 判好，grade_basis =
    `fast_pass_margin`；单分数 / 分数并列（分差 0）/ 分差不足 → 仲裁原路径不动。
-2. 放在 GRADE_ARBITER_ENABLED 分支之后：仲裁开关关 = 批次七行为复现档，margin 惰性
-   （A/B 归因基线不被污染）；GRADE_MARGIN_ENABLED 总开关（关 = 批次八行为）。
+2. 放在 GRADE_ARBITER_ENABLED 分支之后：仲裁开关关 = 行为复现档，margin 惰性
+   （A/B 归因基线不被污染）；GRADE_MARGIN_ENABLED 总开关（关 = 行为）。
 3. 阈值按 gte-rerank 分数尺度校准；本地 cross-encoder 降级时分数尺度不同——与既有
    带宽阈值（PASS_HIGH/EDGE_LOW）同一既有局限，不新增恶化。
 
@@ -150,12 +150,12 @@ margin 最高 0.167。反例定阈值：gs-053 margin 0.078 距 0.08 仅 0.002�
 但会碰 gs-053，不取；降阈值 = 改配置无需改代码，留作后续观察。
 
 **验证记录（2026-12-10）：**
-1. ast 3/3；快照 pytest **277 passed + 1 skipped**（批次十二基线 270+1 +
+1. ast 3/3；快照 pytest **277 passed + 1 skipped**（基线 270+1 +
    TestGradeMargin 7 例：快过免仲裁 / 分差不足 / 边界 ≥（浮点原值注入钉语义）/ 
    单分数 / 并列 / 总开关关 / 仲裁关惰性）。现有测试零改动：其分数夹具统一分
    = 分差 0，margin 天然不触发。
 2. 对照对账（golden_golden_after_b13 / agentic_agentic_after_b13 vs b11 存档）：
-   - golden rerank 61/62 逐例一致，1 例 gs-025 rank 5→4 相邻换位（与批次十一对账
+   - golden rerank 61/62 逐例一致，1 例 gs-025 rank 5→4 相邻换位（与对账
      同款服务端排序抖动；harness 直调检索，margin 不涉及）
    - agentic：grade_basis 分布 arbiter:answerable 39→30、arbiter:insufficient 8→6、
      fast_pass_margin 0→10——**边缘带仲裁调用 47→36（-11）**；weak 8→6；rewrites
@@ -169,7 +169,7 @@ margin 最高 0.167。反例定阈值：gs-053 margin 0.078 距 0.08 仅 0.002�
      （金块被改写救回后答案变化，judge 抓 1 条不支持陈述；margin 未触发）；多轮
      recall@3 0.7→0.9（gs-066/069 被改写救回，margin 未触发）
    - gs-053 守卫成立：仍走改写且救回（fast_pass rw1，r@3=1.0）
-3. 验收结论：全部验收线达标，**升级触发器 1 结案**（触发器 2 已于批次九证伪结案）。
+3. 验收结论：全部验收线达标，**升级触发器 1 结案**（触发器 2 已于证伪结案）。
 
 
 

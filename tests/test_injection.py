@@ -1,4 +1,4 @@
-"""注入防线契约测试（批次四）：清洗层标记、提示词层规则、计数链路、流式透出。
+"""注入防线契约测试：清洗层标记、提示词层规则、计数链路、流式透出。
 
 方法谱系：fitness 9.22 双层防御——提示词规则管理解（规则 8-10），
 机制层（utils/sanitize）管内容形态。两层各自的契约都在本模块钉死。
@@ -110,7 +110,7 @@ def test_flagged_count_reaches_response_and_stats():
 
 
 def test_stream_done_carries_flagged_count():
-    """流式形态：done 事件带 injection_flagged（批次四增量字段）"""
+    """流式形态：done 事件带 injection_flagged（增量字段）"""
     with patch("storage.embedder.embed_texts") as m_embed, \
          patch("dashscope.MultiModalConversation.call") as m_llm, \
          patch("retrieval.searcher.search_with_rerank") as m_search:

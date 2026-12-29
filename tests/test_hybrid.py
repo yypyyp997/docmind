@@ -1,8 +1,8 @@
-"""批次六：混合召回测试——RRF 融合 / 分词 / 降级契约 / 开关。
-批次七：merge_contexts——两轮检索结果合并（补救回环的结果层合并原语）。
-批次八：merge_contexts 重设计（后轮优先——ADR-005 跨查询分数不可比）
+"""混合召回测试——RRF 融合 / 分词 / 降级契约 / 开关。
+merge_contexts——两轮检索结果合并（补救回环的结果层合并原语）。
+merge_contexts 重设计（后轮优先——ADR-005 跨查询分数不可比）
 + search_with_rerank 精排引擎三态（api/local/auto）与降级计数。
-批次十一：allowed_groups 分组权限白名单在召回链路的透传契约（SQL 层收窄）。
+allowed_groups 分组权限白名单在召回链路的透传契约（SQL 层收窄）。
 
 分层 mock：hybrid_recall 依赖的 search 与 fulltext_search 全部 monkeypatch
 （不连库、不调 embedding/LLM）；settings 开关用 monkeypatch.setattr 即还原。
@@ -62,12 +62,12 @@ def test_rrf_empty_rankings():
     assert rrf_fuse([[], []]) == []
 
 
-# ---------- merge_contexts（批次八：后轮优先合并——ADR-005 跨查询分数不可比）----------
+# ---------- merge_contexts（后轮优先合并——ADR-005 跨查询分数不可比）----------
 
 def test_merge_second_round_owns_slots():
     """后轮优先（gs-069 形态回归守卫）：二轮 rank3 的金块不被一轮高分噪声挤出。
 
-    批次七的"跨轮精排分取优"在这里会丢金块——一轮 A/B/C 分数 0.9/0.8/0.7，
+    的"跨轮精排分取优"在这里会丢金块——一轮 A/B/C 分数 0.9/0.8/0.7，
     二轮金块分数 0.2（查询条件量，跨查询比大小无效）。"""
     a = [V("c1", rerank_score=0.9), V("c2", rerank_score=0.8), V("c3", rerank_score=0.7)]
     b = [V("c1", rerank_score=0.85), V("c2", rerank_score=0.75), V("gold", rerank_score=0.2)]
@@ -107,7 +107,7 @@ def test_merge_truncates_to_top_k():
 
 
 def test_merge_missing_scores_are_fine():
-    """分数缺失（精排降级形态）不影响合并——批次八起不做任何分数比较。"""
+    """分数缺失（精排降级形态）不影响合并——起不做任何分数比较。"""
     a = [V("c1")]
     b = [V("c2")]
     out = merge_contexts(a, b, top_k=2)
@@ -224,7 +224,7 @@ def test_hybrid_fuse_k_truncates_pool(monkeypatch):
     assert len(out) == 3                                  # 融合池截断到 fuse_k
 
 
-# ---------- 分组权限透传（批次十一 ACL）----------
+# ---------- 分组权限透传（ACL）----------
 
 def test_hybrid_passes_allowed_groups_to_both_channels(monkeypatch):
     """ACL：allowed_groups 原样传给向量与全文两条通道（SQL 层同源收窄）。"""
@@ -300,7 +300,7 @@ def test_search_with_rerank_passes_allowed_groups_fallback(monkeypatch):
     assert captured["allowed_groups"] == ["team"]
 
 
-# ---------- search_with_rerank（开关 + 降级计数 + 精排引擎三态，批次八）----------
+# ---------- search_with_rerank（开关 + 降级计数 + 精排引擎三态）----------
 
 def test_switch_off_uses_vector_only(monkeypatch):
     from retrieval import searcher
@@ -360,9 +360,9 @@ def test_rerank_pool_keeps_full_vector_recall(monkeypatch):
 
 
 def test_rerank_api_failure_degrades_with_counter(monkeypatch):
-    """精排失败不再静默（批次八，ADR-006）：计数 + 日志 + 降级召回序。
+    """精排失败不再静默（ADR-006）：计数 + 日志 + 降级召回序。
 
-    批次七前这里是裸 except（stats 看不见精排在挂）——观测缺口回归守卫。"""
+    前这里是裸 except（stats 看不见精排在挂）——观测缺口回归守卫。"""
     from retrieval import searcher
     from storage import usage
 

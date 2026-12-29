@@ -1,4 +1,4 @@
-"""RAGAS 对照评估（批次十七，ADR-013）：业界标准框架 × 自研尺子，同样本对照。
+"""RAGAS 对照评估（ADR-013）：业界标准框架 × 自研尺子，同样本对照。
 
 为什么值得对照（Phase 8 承诺）：自研 evaluation/faithfulness.py 是 RAGAS
 faithfulness（忠实度）的"简化实现"——整体判定，不逐断言拆解。两把尺子量同一批
@@ -216,7 +216,7 @@ def save_archive(rows: list[dict], summary: dict, disagree: list[dict],
                                 "unsupported_claims": r["unsupported_claims"],
                                 "llm_error": r["llm_error"]},
                                ensure_ascii=False) + "\n")
-        for r in disagree:   # 分歧样本：全文证据进存档（归因不再靠重跑，批次八教训同源）
+        for r in disagree:   # 分歧样本：全文证据进存档（归因不再靠重跑，教训同源）
             f.write(json.dumps({"type": "disagreement",
                                 "id": r["id"], "query": r["query"],
                                 "answer": r["answer"], "context_text": r["context_text"],
@@ -230,7 +230,7 @@ def save_archive(rows: list[dict], summary: dict, disagree: list[dict],
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="RAGAS 对照评估（批次十七，ADR-013）")
+    parser = argparse.ArgumentParser(description="RAGAS 对照评估（ADR-013）")
     parser.add_argument("--limit", type=int, default=None, help="只跑前 N 条（试跑）")
     parser.add_argument("--tag", default="run", help="存档文件名标签")
     parser.add_argument("--no-save", action="store_true", help="不写存档（试跑用）")
