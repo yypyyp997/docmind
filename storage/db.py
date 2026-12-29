@@ -116,6 +116,12 @@ def init_tables():
     documents: 文档级元数据，一个文档对应一次 ingest
     chunks:    入库的文本块，通过外键挂在文档下，文档删除时级联删除；
                tsv = 全文检索向量（应用层 jieba 分词写入，GIN 索引）
+    chat_sessions: 会话归属（ADR-009：session_id → owner，续会话越权校验）
+    chat_messages: 多轮对话消息 + 向量（分层记忆的持久化载体）
+
+    ⚠️ 本函数是全量 schema 的唯一建表入口：CI 与本地新库都只走这里。
+    alembic/versions 只服务已有库的增量迁移，补充新表/新列时必须同步两处，
+    否则 CI（init_tables）和本地（既有库）会出现表集合不一致。
     """
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -155,4 +161,26 @@ def init_tables():
             # 查询侧校验见 document_store.embed_space_ok / searcher 开头对账。
             cur.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS "
                         "embed_provider TEXT NOT NULL DEFAULT 'cloud'")
+            # 会话归属 + 多轮消息：此前只存在于 alembic 迁移，CI 改用
+            # init_tables 建库后缺这两张表 → chat_store 全线失败（本地旧库有
+            # 迁移留下的表，所以本地一直绿）。并入唯一建表入口，幂等补齐。
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS chat_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    owner      TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT NOW()
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id         SERIAL PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    role       TEXT NOT NULL,
+                    content    TEXT NOT NULL,
+                    embedding  vector(1024),
+                    created_at TIMESTAMP DEFAULT NOW()
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_chat_messages_session "
+                        "ON chat_messages(session_id, created_at)")
         conn.commit()
