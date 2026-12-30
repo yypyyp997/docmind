@@ -15,7 +15,7 @@
 | 灾备恢复 | 真删主库全链路重建 44s | ADR-018 演练实测 |
 | 通道可切换 | 生成 / 嵌入 / 精排三通道各自云端 ↔ 本地一行切换 | ADR-020 |
 
-技术栈：LangGraph · PostgreSQL + pgvector · Redis · FastAPI · DashScope（云端通道）· Ollama + bge 系列模型（本地通道）· MCP · Docker
+技术栈：LangGraph · PostgreSQL + pgvector · Redis · FastAPI · Alembic（数据库迁移）· DashScope（云端通道）· Ollama + bge 系列模型（本地通道）· MCP · Docker
 
 > 前作：[fitness_rag_agent](https://github.com/yypyyp997/fitness_rag_agent)（健身领域 RAG / Agent，22 条踩坑复盘）。本项目沿用其验证过的工程方法论（编排分层 / 降级防线 / 评估驱动 / 提示词防注入），在文档领域从零落地企业级技术栈。
 
@@ -75,7 +75,11 @@ docker compose up -d --build
 $env:HF_ENDPOINT = "https://hf-mirror.com"
 .venv\Scripts\python.exe scripts\ingest_docs.py --yes
 
-# 5. 测试与评估
+# 5. 建表（alembic 迁移链：开发库 + 测试库；ingest 入库时也会自动建，这里显式补测试库）
+python -m alembic upgrade head
+$env:ENV = "test"; python -m alembic upgrade head; Remove-Item Env:ENV
+
+# 6. 测试与评估
 .venv\Scripts\python.exe -m pytest -q                                        # 331 passed + 1 skipped
 .venv\Scripts\python.exe evaluation\golden_eval.py --mode both --tag first   # 检索回归存档
 ```
@@ -90,7 +94,7 @@ $env:HF_ENDPOINT = "https://hf-mirror.com"
 - **忠实度**：`faithfulness.py`（自研整体判定，日常用）+ `ragas_eval.py`（RAGAS 逐断言对照，外部效度基准；两者方向一致率 95.2%，拒答场景自研口径更合理——ADR-013）；
 - **端到端**：`agentic_eval.py`——真实链路问答 + 检索命中 + 忠实度两腿健康率。
 
-CI（持续集成）：每次 push 自动跑 pytest 门禁（`.github/workflows/ci.yml`，PG / Redis 服务容器 + mock 档，全程零密钥），构建门禁先行验证镜像可构建。分数退化信号以存档对照为准（偏离 > 0.02 回本地核实）。
+CI（持续集成）：每次 push 自动跑 pytest 门禁（`.github/workflows/ci.yml`，PG / Redis 服务容器 + mock 档，全程零密钥），构建门禁先行验证镜像可构建；建库走 alembic 迁移链——两个库每次都是全新空库，迁移链完备性随每次 push（推送）被全链路验证（ADR-022）。分数退化信号以存档对照为准（偏离 > 0.02 回本地核实）。
 
 ## 运维
 
@@ -124,6 +128,12 @@ CI（持续集成）：每次 push 自动跑 pytest 门禁（`.github/workflows/
 - 本地档显存账本（实测）：qwen3:8b 6.4GB + 嵌入 1.3GB + 精排 1.1GB ≈ 8.8GB / 16GB；api 容器内存限额 4g 防 CUDA 回退 CPU 时 OOM；
 - 容量语义变化：云端 40.8 req/s（过载 503 快败、熔断接住）→ 本地 5.3 req/s（过载排队慢答不失败），个位数并发负载够用；升级触发器（单通道回云 / 推理加速 / judge 可配置化）见 ADR-020。
 
+### schema 变更流程（ADR-022）
+
+- 唯一路径 = 新增 alembic 迁移文件（`alembic/versions/`，手写 upgrade / downgrade（回滚）；项目无 ORM（对象关系映射）模型，autogenerate（迁移自动生成）不可用）；
+- 应用：`python -m alembic upgrade head`（开发库）；测试库先设 `$env:ENV="test"` 再执行同命令。`storage/db.py` 的 init_tables 已壳化为 alembic 转发入口，ingest / 冒烟脚本零改动走同一路径；
+- 禁区：任何代码 / 脚本 / 手工 psql（PG 命令行客户端）直接写 DDL（数据定义语言）——CI 每次按迁移链在全新空库建表，绕过迁移的改动会被 CI 判红。
+
 ## 设计决策
 
 关键选型一份 ADR 一条记录（背景 / 备选 / 决策 / 取舍 / 验证 / 升级触发器），全量 22 份见 [docs/adr/](docs/adr/)（附索引与状态表）。精选：
@@ -140,6 +150,7 @@ CI（持续集成）：每次 push 自动跑 pytest 门禁（`.github/workflows/
 | [016](docs/adr/016-capacity-baseline.md) | 容量基线 | 安全运营区 / 软退化区 / 结构顶 / 外部顶，全部实测 |
 | [018](docs/adr/018-disaster-recovery-drill.md) | 灾备演练 | 真删主库七阶段全链路演练，44s 恢复 |
 | [020](docs/adr/020-model-channel-localization.md) | 模型通道本地化 | 三通道工厂 + 空间戳防线 + 本地容量基线 |
+| [022](docs/adr/022-alembic-single-path.md) | 迁移路径收敛 | 建表双轨收敛为 alembic 单一路径，CI 全新库即完备性裁判 |
 
 ## 已知局限（诚实记录）
 
