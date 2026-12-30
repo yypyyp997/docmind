@@ -1,22 +1,7 @@
-"""知识库批量入库 / 全量重建：语料进库的唯一通道（见《知识库入库与运营管理》规范五）。
+"""批量入库与全量重建。
 
-用法：
-    python scripts/ingest_docs.py --dry-run                              # 清单模式：列将入库文件，不连库、不调外部 API
-    python scripts/ingest_docs.py                                        # 增量同步：入库磁盘新增/哈希变化的文件，并对账磁盘-库差异
-    python scripts/ingest_docs.py --rebuild --yes                        # 全量重建：清空文档与块表后按磁盘语料重建（破坏性，需二次确认）
-    python scripts/ingest_docs.py --rebuild --yes --only team/mcp-en     # 只重建指定前缀（须以分组目录开头）
-
-设计要点：
-    1. doc_name = 相对 docs/kb 的 POSIX 路径（如 team/mcp-en/mcp-intro.md），全局结构化唯一。
-       旧实现 doc_name 跟随传入目录（相对 base），同一文件换目录即换名、跨域同名互相覆盖——已废弃。
-    2. 分组 = doc_name 首段（public/team/restricted）；一 ACL 按该前缀鉴权
-       （ADR-008：检索层 SQL 白名单收窄，api 层档位→分组映射）。
-       不在分组目录下的语料文件一律跳过并列出，不静默入库。
-    3. 全量重建以磁盘为唯一事实源：清空 documents/chunks 后重建，顺带清掉历史漂移行
-       （如旧路径残留 tutorial\\testing.md）。清库是破坏性操作：--rebuild 必须搭配 --yes 才执行。
-    4. 增量模式只增不删（对账告警提示漂移），删除走 API 或全量重建——脚本保持幂等可重放。
-    5. 哈希一律按文件字节计算（文本与二进制统一、deterministic），与 api /api/ingest 的文本哈希互不混用。
-    6. 入库提交成功后 save_document 内部 bump_kb_version 使响应缓存失效；rebuild 结束再兜底 bump 一次。
+doc_name 为相对 docs/kb 的 POSIX 路径，首段 public/team/restricted 即分组。
+--rebuild 会清空 documents 和 chunks，必须同时传 --yes。
 """
 from __future__ import annotations
 
@@ -153,7 +138,7 @@ def run_incremental(files: list[Path]) -> int:
     drift = sorted(stored - disk_names)
     print(f"增量完成: 入库 {ok}，跳过 {skip}，失败 {fail}，耗时 {time.time() - started:.1f}s")
     if drift:
-        print(f"⚠ 对账发现 {len(drift)} 条漂移（库中有、磁盘无；增量模式不删除）:")
+        print(f"注意：对账发现 {len(drift)} 条漂移（库中有、磁盘无；增量模式不删除）:")
         for name in drift[:20]:
             print(f"  - {name}")
         if len(drift) > 20:
@@ -199,7 +184,7 @@ def run_rebuild(files: list[Path], only: str | None) -> int:
     drift = sorted(stored - disk_names)
     print(f"重建完成: 入库 {ok}，跳过 {skip}，失败 {fail}，耗时 {time.time() - started:.1f}s")
     if drift:
-        print(f"⚠ 重建后仍有 {len(drift)} 条库内文档不在磁盘清单（多为本次入库失败遗留）:")
+        print(f"注意：重建后仍有 {len(drift)} 条库内文档不在磁盘清单（多为本次入库失败遗留）:")
         for name in drift[:20]:
             print(f"  - {name}")
     if failures:
@@ -229,7 +214,7 @@ def main() -> int:
         run_dry_run(files, skipped)
         return 0
     if args.rebuild and not args.yes:
-        print("⚠ 全量重建将清空 documents/chunks 后按磁盘语料重建（破坏性操作）。")
+        print("注意：全量重建将清空 documents/chunks 后按磁盘语料重建（破坏性操作）。")
         print("  确认执行请追加 --yes；先预览清单可用 --dry-run。")
         return 2
     if args.rebuild:

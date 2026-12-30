@@ -1,33 +1,7 @@
-"""检索层：语义检索入口 + 混合召回编排。
+"""检索入口。
 
-metadata filter 顺路支持：doc_name 参数可按文档过滤（企业 RAG 标准能力）。
-检索返回带 distance（越小越相似），调用方自己决定取多少；
-起每条结果附 chunk_id（数据库主键——RRF 融合按 chunk 去重的稳定键）。
-
-两阶段检索（改造第一阶段，改造第二阶段的引擎与降级）：
-- 召回：HYBRID_ENABLED 开 → 向量 + 全文 → RRF 融合（hybrid_recall）；
-        关 → 纯向量（前行为，kill switch 回退路径）；
-        全文通道异常 → 降级纯向量 + hybrid_degraded 计数（对标"降级默认放行"）
-- 精排：统一契约经 retrieval.rerank_provider 执行（收口）——引擎三态
-        （RERANK_ENGINE=api|local|auto，ADR-006）、失败降级链、rerank_degraded
-        计数全部在供应商层；本编排层零引擎知识，一行调用（的引擎判断
-        已从本文件移出）
-- 分组权限（ADR-008）：allowed_groups = 可见分组前缀白名单，
-        向量与全文两条召回通道在 SQL 层同源收窄（检索前过滤，非检索后丢弃）；
-        None = 不过滤（评估 harness 与既有调用方的现行为）
-
-段级耗时自报（ADR-014）：本层的段经 utils.timing.segment 写进
-当前采集缓冲——embed_ms（查询向量化）/ vector_ms（向量召回 SQL）/
-fulltext_ms 在 hybrid 内 / recall_ms（召回整体，混合或纯向量）/ rerank_ms
-（精排整体，含 auto 的降级尝试）。没人捕获时（评估 harness、直连调用）
-零副作用；签名不变。
-
-向量空间戳校验（ADR-020）：库中每行 documents.embed_provider
-记录向量产自哪个嵌入通道（cloud/local），search() 开头对账（毫秒级 DISTINCT），
-不一致抛 EmbeddingError 带重嵌入指引——云/本地嵌入模型即使同为 1024 维，
-语义空间也互不可比，混用 = 检索静默垃圾结果，宁拒检不混检。
-hybrid_recall 的向量通道内部也走本模块 search()（单一收口），混合与纯向量
-两条召回路径共享同一校验。
+search() 只做向量检索，search_with_rerank() 串联混合召回和精排。
+查询前会校验 documents.embed_provider 与当前嵌入配置是否一致。
 """
 
 from utils.logger import get_logger

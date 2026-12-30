@@ -1,15 +1,7 @@
-"""DocMind 配置中心：.env 驱动（pydantic-settings），占位符默认值 + env_file 加载。
+"""全局配置。
 
-设计原则：
-- 占位符默认值没问题——问题从来是「.env 是否被加载」
-- model_config 的 env_file 是生命线：没有它 pydantic-settings 不读 .env，
-  全部字段回退默认值（占位符密码 → 认证失败连环坑的真正根因）
-- DASHSCOPE_API_KEY 用 SecretStr：日志打印自动掩码；
-  模块取真实值必须 .get_secret_value()（str() 会拿到掩码）
-- 双库支持：DATABASE_URL（开发）+ TEST_DATABASE_URL（测试），ENV 切换
-- 全项目配置唯一来源：任何模块禁止私自 os.getenv / load_dotenv
-- 回环连接串默认 127.0.0.1 而非 localhost（卡 1 教训：回环收窄后
-  ::1 不再监听，libpq 按 localhost 先试 IPv6 被静默丢包，实测 8.02s vs 0.03s）
+Settings 首次导入时实例化，读取顺序为环境变量、.env、默认值。
+测试需要在导入前设置 ENV、LLM_PROVIDER、EMBED_PROVIDER、RERANK_ENGINE 等变量。
 """
 from pathlib import Path
 
@@ -35,11 +27,11 @@ class Settings(BaseSettings):
     # - LLM_PROVIDER：生成/浓缩/改写/仲裁的聊天模型。local 档统一用
     #   LLM_LOCAL_MODEL 单模型（QA/REWRITE 的成本分层在本地档合并——显存只驻留
     #   一个 LLM，本地 token 不要钱，分层的意义只剩延迟）；cloud 档沿用上面两行。
-    # - EMBED_PROVIDER：查询与文档向量化。⚠️ 嵌入模型决定向量语义空间——切开关
+    # - EMBED_PROVIDER：查询与文档向量化。注意：嵌入模型决定向量语义空间——切开关
     #   后库里旧向量立即失配（searcher 空间戳校验拦截，不静默出垃圾结果），
     #   必须跟一次全量重嵌入：python scripts/ingest_docs.py --rebuild --yes。
     #   两个档位模型都是 1024 维（vector(1024) 列约束）。
-    # - RERANK_ENGINE：api|local|auto（已有，此处不再新增）。⚠️ 本地
+    # - RERANK_ENGINE：api|local|auto（已有，此处不再新增）。注意：本地
     #   bge-reranker 的分数尺度与 gte-rerank 不同，grade 带宽阈值按 gte 校准——
     #   切 local 后观察 grade_basis 分布，必要时金标准离线重跑重校准。
     LLM_PROVIDER: str = Field("cloud", pattern="^(cloud|local)$")

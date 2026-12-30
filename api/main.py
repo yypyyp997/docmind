@@ -1,64 +1,7 @@
-"""api/main.py v2：settings 化 + 结构化请求日志中间件。
+"""FastAPI 服务入口。
 
-相对 v1 的变化：
-- 配置全部走 config.settings（load_dotenv/os.getenv 私用清零）
-- LOG_LEVEL/LOG_FORMAT 环境变量可控（LOG_FORMAT=json 生产结构化）
-- 请求日志中间件：方法/路径/状态码/耗时一次成型（/health 降噪跳过）
-- 认证失败与降级事件进日志（security 事件可审计）
-
-（并发防护）：
-- make_rate_limiter 限流依赖工厂，挂 /api/ask 与 /api/search：
-  认证态按 API-Key 哈希计数、匿名/开发态按来源 IP 计数；超限 429 + Retry-After；
-  Redis 不可用放行（降级方向：故障不拦客）
-
-（可观测性）：
-- request_id 全链路：透传/生成 X-Request-Id → contextvars → 日志自动携带 → 响应头返回
-- token 用量记账：dashscope usage → Redis 三维度（会话/密钥/全局），写入方 storage.usage
-- GET /api/usage（用量查询）、GET /api/stats（请求/降级/检空/限流拒绝计数）
-
-（注入防线 + 响应缓存）：
-- /api/ask 接响应缓存：键 = 知识库版本 + 问题 + 历史指纹（多轮正确性要求——
-  历史不进键会把追问答成首轮答案）；入库/删除在 storage 层递增版本即失效，
-  TTL 是时间维度的兜底；RESPONSE_CACHE_ENABLED 是 kill switch
-- 缓存命中跳过检索与 LLM（usage 为 None——不造数据），JSON 直接返回、
-  SSE 按事件契约重放（session → retrieved → delta → done），会话照常持久化
-  （否则下一轮历史缺一轮）
-- 注入计数：图状态的 injection_flagged（本轮被清洗机制标记的疑似指令片段数）
-  → stats.injection_flagged + 响应体/.done 事件透出（可观测增量字段，客户端可忽略）
-
-（检索侧分组权限 ACL，ADR-008）：
-- 档位 public < team < restricted：匿名/开发态 = public，主 API_KEY = restricted
-  （全量，向后兼容），API_KEY_CLEARANCES 映射钥匙 → 指定档位（也参与认证）
-- ask/search 按调用方档位把可见分组白名单传进检索层（SQL 前缀过滤，两条召回
-  通道同源收窄）；ACL_ENABLED=False 或评估 harness 直连 agent 层 = 不过滤（现行为）
-- 响应缓存键加档位段——restricted 的答案不能 replay 给低档位调用方
-
-（会话越权校验，ADR-009）：
-- 会话归属登记 chat_sessions（owner = 调用方身份 key:哈希 / anon）；续会话
-  先验归属：不是你的 → 404（不泄露存在性）；查无归属行（存量旧会话/捏造 ID）
-  → 同样 404（fail-closed，宁可作废不可越权）
-- 校验在 api_ask 分叉之前——阻塞/流式/缓存重放三条路径单点覆盖；被拒请求
-  在 embedding 调用之前返回（不花冤枉钱）
-- SESSION_OWNERSHIP_ENABLED 总开关（关 = 现行为）；存储失败按拒绝处理
-
-（段级耗时观测，ADR-014）：
-- /api/ask 与 /api/search 响应体带 timings 字段（SSE 在 done 事件）：进程内
-  段级毫秒，键名契约见 utils.timing——api 前置的向量化（embed_ms）由本层
-  capture 后并入图内段级；缓存命中只花了向量化，timings 如实只有 embed_ms
-- 每次问答落一条 ask_segments 日志（JSON 与流式 finally 各一处）——
-  "从请求到 SQL"三层证据链的中间层：bench_load（端到端）↔ timings（本层）
-  ↔ slow_queries（SQL 层）
-
-（LLM 供应商熔断，ADR-015）：
-- 供应商故障的显式行为在本层收口为三种（全部秒级，不再有分钟级白等或 500 裸栈）：
-  ① 生成熔断快败：图层熔断开启 → llm_error 带"熔断"语义 → status=degraded
-     响应（检索结果保留）——降级路径是批四既有契约，本层零新增分支
-  ② 流式熔断快败：error 事件秒级（detail 带"熔断"语义）
-  ③ 向量化失败显式 503：EmbeddingError 在 api_ask/api_search 捕获——
-     嵌入不进熔断闸（单次调用天然快败），503 + embed_degraded 计数 + 日志
-- /api/health/deep 增 llm_breaker 字段（三态 + 连续失败数 + 冷却剩余秒）——
-  运维与负载均衡可直接读供应商健康；/api/stats 增 llm_breaker_open /
-  llm_breaker_rejected / embed_degraded 三个计数
+提供检索、问答、文档入库、用量和健康检查接口。认证、限流、会话归属、响应缓存
+和 SSE 输出在这一层处理，业务逻辑分别位于 retrieval、agent 和 storage。
 """
 import hashlib
 import json
@@ -370,23 +313,10 @@ def api_delete_document(doc_name: str):
 
 @app.post("/api/ask", dependencies=[Depends(make_rate_limiter("ask")), Depends(verify_api_key)])
 def api_ask(req: AskRequest, x_api_key: str = Header(default="")):
-    """文档问答：完整 RAG 链路（检索 → 生成 → 引用溯源）。
+    """问答接口。
 
-    两种响应形态（同一端点，stream 参数切换）：
-    - stream=false（默认）：完整 JSON——answer + sources + session_id + usage
-      + injection_flagged+ timings（段级毫秒）
-    - stream=true：SSE 真流式——session → retrieved → delta×N → done；失败 → error
-      （done 事件带 usage、injection_flagged、timings 字段）
-    多轮对话：带 session_id 按分层记忆装配历史；不带则新建会话并回传 session_id。
-    用量记账：LLM 调用成功后 token 用量落 Redis 三维度；
-    降级/检空计数进 stats（Redis 不可用全部静默跳过）。
-    响应缓存：命中跳过检索与 LLM；usage 为 None（无调用不造数据）；
-    timings 如实只剩 embed_ms（缓存探测前唯一真实执行的开销）。
-    段级耗时：图内各节点毫秒由 state["timings"] 回传，本层把
-    api 前置的向量化并入——一次请求"检索/精排/生成各占多少"直接可读。
-    供应商故障的显式行为（ADR-015）：生成熔断快败 → status=degraded
-    响应带检索结果（秒级）；流式 → error 事件（秒级）；向量化失败 → 503
-    （嵌入不进熔断闸：单次调用天然快败，不再 500 裸栈）。
+    处理认证、会话归属、问题向量化、历史装配、缓存探测和图执行。
+    stream=false 返回 JSON，stream=true 通过 SSE 输出检索、生成和完成事件。
     """
     from agent.graph import ask, ask_stream
     from storage.cache import cache_get, cache_set, get_kb_version, incr_counter

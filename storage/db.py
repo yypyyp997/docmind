@@ -1,21 +1,7 @@
-"""存储层：PostgreSQL 连接管理（连接池）+ 建表。
+"""PostgreSQL 连接管理。
 
-设计：
-- 连接串走 settings.ACTIVE_DATABASE_URL——ENV 决定开发库/测试库，
-  与 alembic/env.py 同一开关（接线修正：原先直连 DATABASE_URL，
-  测试里事后设 os.environ 对已实例化的 settings 单例无效，本地跑测试
-  会把测试数据写进开发库；conftest 现在在 settings 实例化之前设 ENV=test，
-  套件统一走测试库）
-- （ADR-010）：连接池落地——兑现本模块原 docstring「连接池等上量
-  后再优化」的欠条。psycopg_pool 惰性单例（首用创建，进程内复用），
-  min/max/借用超时全走 settings；get_connection() 返回统一的 with 上下文，
-  退出时提交/回滚语义与原直连完全一致，全仓 25 个调用点零改动
-  （scripts/check_db.py 的裸赋值用法已随本批统一为 with）。
-  DB_POOL_ENABLED=False 回退每次独立直连（原行为，回滚路径）。
-- 池满：借用等待 DB_POOL_TIMEOUT_SECONDS 秒后按连接失败处理（StorageError，
-  与原直连失败同一降级出口）——不无限排队，过载快速失败。
-- init_tables() 幂等：CREATE TABLE IF NOT EXISTS + ADD COLUMN IF NOT EXISTS，
-  跑多少遍表结构都一样（的 tsv 列与 GIN 索引沿用该惯例）
+连接通过连接池复用，get_connection() 提供统一的事务上下文。
+schema 变更只通过 alembic 迁移完成，init_tables() 保留为既有调用点的兼容入口。
 """
 from contextlib import contextmanager
 
@@ -112,12 +98,7 @@ def get_connection():
             conn.close()
 
 def init_tables():
-    """
-    本函数曾直接维护全量建表语句，与 alembic 迁移链
-    双轨并行，两边各自漂移导致 CI 新库缺列连红。2026-12 收敛为单一迁移路径：
-    任何 schema（表结构）变更只能通过新增 alembic 迁移文件发生，
-    本函数保留壳形态是为了 ingest/smoke 等既有调用点零改动地走同一条路。
-    """
+    """执行 alembic upgrade head，保留给 ingest 和冒烟脚本等既有调用点。"""
     from pathlib import Path
 
     from alembic import command

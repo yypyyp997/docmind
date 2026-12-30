@@ -1,22 +1,6 @@
-"""灾备演练主脚本（ADR-018）——把 ADR-011 的备份体系放到真实灾难里打一次。
+"""灾备演练脚本。
 
-演练剧本（全部真动作，不模拟返回值）：
-    [1/7] 前置体检：备份三件套存在 + SHA-256 对清单 + PG/API 容器在跑
-    [2/7] 模拟灾难：DROP 主库（--confirm-gone 显式授权；API 容器在跑则拒绝）
-    [3/7] 语料恢复验证：zip 完整性 + 解包临时目录 + 与 docs/kb 逐文件 SHA-256 比对
-    [4/7] 整库重建：restore_db.py --target docmind --yes（库已不存在 → 自动跳过安全网）
-    [5/7] 行数快照对账：manifest.dump.tables vs 恢复后实际逐表行数
-    [6/7] 缓存与入口：kb:version 探测（预期 0/不存在=可自愈）→ 重启 api → /health → /api/search 冒烟
-    [7/7] 收官结论：逐阶段 PASS/FAIL + 日志落盘路径
-
-安全设计：
-- 必须 --confirm-gone 才执行 DROP（演练是破坏性动作，参数即授权）；
-- API 容器在跑时拒绝 DROP（连接池常驻会让 DROP 卡死，也会让"灾难"不彻底）；
-- 语料恢复只解包到临时目录，绝不覆盖 docs/kb 本尊；
-- 全程落盘 logs/drill_dr_<时间戳>.log（UTF-8），退出码：0=全绿 / 1=演练失败 / 2=前置失败 / 3=重建失败。
-
-用法（仓库根）：
-    D:\\docmind\\.venv\\Scripts\\python.exe scripts/drill_disaster_recovery.py --confirm-gone
+执行删库、恢复、对账、重启和接口冒烟，需要 --confirm-gone 显式确认。
 """
 import argparse
 import hashlib

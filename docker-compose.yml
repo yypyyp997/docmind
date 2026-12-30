@@ -29,7 +29,7 @@ services:
       - -c
       - lock_timeout=5000
     # （ADR-019）容器资源防线：mem_limit 是防线不是调优——任一容器
-    # 内存失控时被内核 OOM kill（内存溢出终止）只死自己，不拖垮整机（此前
+    # 内存失控时被内核 OOM kill 只死自己，不拖垮整机（此前
     # 四容器均无上限，PG OOM = 全栈陪葬）。数值取"预期用量的数倍"封顶而非
     # 精调；soak（长时间稳定性压测）数据进来后再收紧。shm_size：PG 默认
     # /dev/shm 64MB，并行查询/大排序可能不够，256MB 标准配置。
@@ -70,7 +70,7 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql://docmind:docmind123@postgres:5432/docmind
-      # 批二十五：容器内本地模型（嵌入/精排）权重下载走国内镜像站——官方源
+      # 容器内本地模型（嵌入/精排）权重下载走国内镜像站——官方源
       # 元请求能通但大文件传输慢且断续，实测卡住检索（第一次向量化等权重下完
       # 才开始）。宿主机跑重嵌入同样需要：$env:HF_ENDPOINT="https://hf-mirror.com"
       HF_ENDPOINT: https://hf-mirror.com
@@ -81,7 +81,7 @@ services:
       REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD 未在 .env 设置}@redis:6379/0"
     # （ADR-019）：内存防线——Python + 检索栈实测 RSS（进程实际
     # 内存占用）约 200-300MB，1g = 三倍余量封顶（防线非精调）。
-    mem_limit: 4g   # 批二十五：GPU 档正常时余量充足；CUDA 不可用回退 CPU 时权重进内存（嵌入1.3+精排1.1+torch0.5GB）也不撞线
+    mem_limit: 4g   # GPU 档正常时余量充足；CUDA 不可用回退 CPU 时权重进内存（嵌入1.3+精排1.1+torch0.5GB）也不撞线
     gpus: all
     depends_on:
       postgres:
@@ -90,7 +90,7 @@ services:
         condition: service_healthy
     restart: unless-stopped
     volumes:
-      - hf_cache:/root/.cache/huggingface   # 批二十五：HF（HuggingFace，模型社区）缓存持久化
+      - hf_cache:/root/.cache/huggingface   # HF 缓存持久化
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
       interval: 30s
@@ -131,7 +131,7 @@ services:
       retries: 5
     restart: unless-stopped
 
-  # （网络边界）：TLS（传输层安全）反向代理——对外唯一入口。
+  # （网络边界）：TLS 反向代理——对外唯一入口。
   # tls internal = 自签证书（本机/演示形态，浏览器与 curl -k 会提示不受信）；
   # 真域名部署：把 docker/Caddyfile 第一行 :8443 换成域名并删掉 tls internal，
   # Caddy 自动向 Let's Encrypt 签发续期——入口唯一改动点。

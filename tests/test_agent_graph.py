@@ -1,39 +1,7 @@
-"""Agent 层测试：图的编排正确性（mock LLM，不烧钱）。
+"""Agent 图测试。
 
-测试策略：
-- mock retrieval.searcher.search_with_rerank（检索层已被 searcher 测试覆盖）
-- mock dashscope.MultiModalConversation.call（生成层不在本层测真实调用）
-- 只测 LangGraph 的编排契约：节点串联、条件边回环、状态传递、引用解析、降级路径
-
-（查询理解）mock 约定：
-- ask() 路径 dashscope 按「调用序」分流（side_effect 列表 = 执行顺序：浓缩/仲裁/
-  改写在前、生成在后）；流式用 kwargs.get("stream") 分流——只有生成走 _stream，
-  查询理解恒为非流式 _generate（无流式回调，不进 messages 事件流）
-- 失败注入用 Exception("... down")：不命中瞬时故障标记 → 不重试，直接走降级
-  分支（不会放大调用次数，与 call_with_retry 的故障分类契约一致）
-- 契约变化点：检索空 → grade 判弱 → 触发一次补救改写。原「完全不调 LLM」
-  变为「生成调用为零、改写调用一次」——两个空检索用例按新契约更新
-
-（检索质量仲裁）mock 约定：
-- grade 两级信号：分数带夹具按边界留余量选值（0.05=fast_fail、0.3=边缘带、
-  0.9=fast_pass），避免依赖 settings 默认值的边界比较
-- 边缘带触发仲裁响应替身 _arbiter(answerable)：JSON 契约
-  {"answerable": bool, "reason": str}；调用序中仲裁与浓缩/改写同为非流式
-- grade_basis 是「最终一次 grade」的判定依据——补救回环后会被二轮判定覆盖，
-  断言以终态为准
-
-（判定可复现性）mock 约定：
-- 仲裁调用锁定 temperature=0（payload 断言）；生成调用不带温度键（端点默认）
-  ——判定与生成的采样策略分层由专属用例固化（gs-048 探针：默认温度下
-  同一输入三次判定 [True, False, False]，评估尺子带采样噪声）
-
-（ACL）mock 约定：
-- allowed_groups 进初始 state 并透传 search_with_rerank：默认 None（不过滤，
-  评估 harness 数字不变的对照保证），显式传入时原样透传（kwargs 捕获断言）
-
-（margin 快过）mock 约定：
-- 异分数夹具 _vari（zip 逐位打分）——现有 _scored 统一分 = 分差 0，margin 天然
-  不触发，既有边缘带用例语义不变；边界用例以浮点原值注入阈值钉 >= 语义
+覆盖查询浓缩、检索降级、grade 仲裁、改写回环、生成和引用解析。
+LLM 调用均通过 mock 控制，不访问外部接口。
 """
 from unittest.mock import patch, MagicMock
 

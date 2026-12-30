@@ -14,21 +14,21 @@
 
 ## 备选
 
-- a. 只给 LLM（大语言模型）加开关，嵌入/精排维持云端——欠费事故下嵌入仍不可用，检索直接瘫，不够；
+- a. 只给 LLM 加开关，嵌入/精排维持云端——欠费事故下嵌入仍不可用，检索直接瘫，不够；
 - b. 引入 LangChain 统一抽象全量替换——生成通道可用其 `BaseChatModel`，但嵌入/精排造轮子收益低、patch 面全动，过度设计；
 - c. **三通道各自「统一接口 → 分别实现 → 工厂收口」+ 业务层门面保持原契约（选定）**——策略模式 + 简单工厂，改动面收口在工厂与实现模块，业务层调用点零变化，测试 patch 面保住。
 
 ## 决策（6 条）
 
 1. **三通道统一接口 + 工厂收口**：
-   - 生成：接口 = LangChain `BaseChatModel`；实现 = `_QwenChatModel`（DashScope 多模态端点）/ `_LocalChatModel`（Ollama 的 OpenAI 兼容端点，SSE（服务器推送事件）解析 + usage 末帧挂账）；工厂 = `agent/chat_models.py::make_llm()`；graph 只 import `make_llm`，净删 407 行供应商细节。
+   - 生成：接口 = LangChain `BaseChatModel`；实现 = `_QwenChatModel`（DashScope 多模态端点）/ `_LocalChatModel`（Ollama 的 OpenAI 兼容端点，SSE 解析 + usage 末帧挂账）；工厂 = `agent/chat_models.py::make_llm()`；graph 只 import `make_llm`，净删 407 行供应商细节。
    - 嵌入：接口 = `EmbeddingProvider`（抽象基类，embed() + provider_id()）；实现 = `DashScopeEmbedding` / `LocalEmbedding`（归一化 + 1024 维校验）；工厂 = `storage/embedder.py::get_embedding_provider()`（进程内单例）；门面 = `embed_texts()` 契约不变。
-   - 精排：接口 = `RerankFn` 函数契约；实现 = `retrieval/reranker.py`（云端 API（应用程序接口））/ `retrieval/local_reranker.py`（本地 cross-encoder，交叉编码器）；工厂 + 降级链 = `retrieval/rerank_provider.py::get_reranker()` + `rerank_with_fallback()`（auto 档 = API 失败 → 本地 → 召回序，`rerank_degraded` 计数收口）。
+   - 精排：接口 = `RerankFn` 函数契约；实现 = `retrieval/reranker.py`（云端 API）/ `retrieval/local_reranker.py`（本地 cross-encoder）；工厂 + 降级链 = `retrieval/rerank_provider.py::get_reranker()` + `rerank_with_fallback()`（auto 档 = API 失败 → 本地 → 召回序，`rerank_degraded` 计数收口）。
    - 开关：`.env` 的 `LLM_PROVIDER` / `EMBED_PROVIDER` / `RERANK_ENGINE` 三键，cloud/local/api 取值，分区注释带切档速查。
 
 2. **空间戳防线（嵌入通道一致性）**：`documents.embed_provider` 列（NOT NULL DEFAULT 'cloud' 回填存量行）记录每行向量产自哪个通道；查询入口 `embed_space_ok()` 对账库内通道戳与当前配置，失配抛 `EmbeddingError` 带重嵌入指引，api 层转 503（服务暂不可用状态码）——**把无声劣化变成有声快败**。hybrid_recall（混合召回）两路径都经 `searcher.search` 单一收口拦截。切换嵌入通道后必须全量重嵌入：`python scripts/ingest_docs.py --rebuild --yes`。
 
-3. **GPU 档**：容器内嵌入 + 精排模型跑 GPU（torch 装 cu128 版 + compose `gpus: all`），LLM 永远在宿主机 Ollama 的 GPU 上（与此开关无关）。显存账本（实测）：qwen3:8b 6.4GB（含 16k 上下文 KV 缓存）+ 嵌入 bge-large-zh-v1.5 1.3GB + 精排 bge-reranker-base 1.1GB ≈ **8.8GB / 16GB**，余量充足。防线：api 容器 `mem_limit: 4g`（CUDA（计算统一设备架构）回退 CPU 时权重进内存约 3.2GB，3g 会 OOM（内存溢出），取余量）。
+3. **GPU 档**：容器内嵌入 + 精排模型跑 GPU（torch 装 cu128 版 + compose `gpus: all`），LLM 永远在宿主机 Ollama 的 GPU 上（与此开关无关）。显存账本（实测）：qwen3:8b 6.4GB（含 16k 上下文 KV 缓存）+ 嵌入 bge-large-zh-v1.5 1.3GB + 精排 bge-reranker-base 1.1GB ≈ **8.8GB / 16GB**，余量充足。防线：api 容器 `mem_limit: 4g`（CUDA（计算统一设备架构）回退 CPU 时权重进内存约 3.2GB，3g 会 OOM，取余量）。
 
 4. **模型分发**：`hf_cache` 具名卷挂容器 `/root/.cache/huggingface`（权重持久化，重建容器/换镜像不重下）；容器与宿主机一律 `HF_ENDPOINT=https://hf-mirror.com`（国内直连 huggingface.co 官方源大文件传输卡死，教训见下）；容器内模型用 `docker exec` 预下载（3.8GB 就位）。
 

@@ -1,31 +1,7 @@
-"""检索评估 harness：黄金集驱动的检索层评估——评估先行，当的尺子。
+"""检索层评测。
 
-黄金集：evaluation/golden_set.jsonl（起含多轮用例，本 harness 自动跳过——
-固定查询口径（62 条）保持跨版本可比；多轮用例走 agentic_eval 的端到端口径）
-指标（doc 级判定：结果 chunk 的 doc_name 落在标注相关文档集合内即命中）：
-- recall@k:  top-k 覆盖的相关文档比例（多相关文档按比例计分）
-- MRR:       第一个相关文档排名（1 起）的倒数，全序计算
-- hit@3:     top3 的 content+heading_path 含任一标注关键词（兼容 ADR-002 口径）
-双管线对照：vector（纯向量 top10）/ rerank（召回 20 + 精排 10）。
-embedding 全量批量一次，两条管线复用同一查询向量——embedding 调用数与管线数无关。
-切片汇总：总体 + 按 domain / lang_target / difficulty，逐例与汇总存档 evaluation/results/。
-
---rerank-engine 覆盖精排引擎（ADR-006 对比评估）——同一把尺子（黄金集 62
-条）跑 api 精排与本地 cross-encoder 精排，出 recall/MRR/耗时对比表；local 需已安装
-sentence-transformers（可选依赖，见 retrieval/local_reranker.py）。
-
-小节级标注（ADR-007）——golden_set 可选 section_hints 字段（每条 {"doc",
-"key"}，key 为标题关键字子串，空串 = 无标题语料的文档级标注），逐例与汇总新增
-section_hit@3 / section_mrr 双口径指标，存档新增 heading_paths（与 ranked_docs
-对位）。doc 级口径与历史完全一致，两套分数并存互不替代。
-
-用法：
-    python evaluation/golden_eval.py                     # 双管线全量 + 存档
-    python evaluation/golden_eval.py --mode vector       # 只跑单管线
-    python evaluation/golden_eval.py --limit 5           # 试跑前 5 条
-    python evaluation/golden_eval.py --tag baseline      # 存档标签（before 用 baseline）
-    python evaluation/golden_eval.py --mode rerank --rerank-engine local --tag rerank_local
-                                                         # 本地 cross-encoder 对比跑（ADR-006）
+在固定黄金集上比较纯向量和精排两条管线，计算 doc/section 级 recall@k、MRR
+和 hit@3，结果写入 evaluation/results/。
 """
 from __future__ import annotations
 

@@ -1,62 +1,7 @@
-"""负载基准（ADR-010）：本地压测 /api/search（纯基建）与 /api/ask（端到端采样）。
+"""接口压测脚本。
 
-用法（仓库根，venv python）：
-    python scripts/bench_load.py --key <API_KEY> --mode search --levels 1,4,8,16,32,64 --n 64 --pg-sampling --probe --gap-seconds 10 --out auto
-    python scripts/bench_load.py --key <API_KEY> --mode ask --levels 1,4,8,16,32,64 --n 64 --probe --gap-seconds 10 --out auto
-    --out 不带值 = 结果自动落盘 logs/bench_<mode>_<时间戳>.txt（留档不再靠截图）
-    --out 路径   = 落盘到指定路径
-
-限流注意（修订）：基准窗口先把限流放大——.env 注入 RATE_LIMIT_ASK_AUTH=1000 /
-RATE_LIMIT_SEARCH=1000 后 docker compose up -d --force-recreate api，否则高并发档全是 429，
-量的是限流器不是容量；窗口内档间 gap 10s 即可（给供应商喘息 + 熔断冷却），测完还原。
-熔断器保持开启压测：若在高档位开闸，那本身就是容量结论的一部分（供应商配额即硬顶），
---probe 的 llm_breaker 快照会把它记进档案。
-
-口径：
-- search = POST /api/search（不走 LLM）——量的是基建：PG + Redis + 连接池 + 嵌入/精排；
-- ask = POST /api/ask stream=false（完整链路、真 LLM，费用几厘/次，n 自控），
-  每问带唯一后缀避免命中响应缓存（缓存命中的延迟没有基准意义）；
-- --pg-sampling 后台每 0.5s 采样 pg_stat_activity 连接数——验证池真的封顶。
-
-（容量标定，ADR-016）：
-- 吞吐列 req/s（每档总请求数 / 墙钟）——"吞吐拐点"直接可读：并发加大而吞吐不再涨
-  的位置就是容量顶；
-- --n 均摊修正：旧实现 per=max(1,n//level) 在档位 > n 时超发请求（n=24、level=64
-  实发 64 发，并发与口径双双失真）——改为把 n 均摊到 level 个线程（余数前置），
-  实发恒等于 n；档位 > n 时实际并发 = n（请求数就是并发上限），要打真正的
-  L64 波次必须 n ≥ 64；
-- 降级列：开闸期/供应商限流的响应是 HTTP 200 + status=degraded，旧口径只数
-  HTTP≥400 会把它们漏成"零错误"——单独计数一列；
-- --probe：每档结束打一发 /health/deep，打印池指标（pool_available/
-  requests_waiting）与 llm_breaker 快照——池排队与熔断开闸直接进基准档案；
-- 客户端 v3（v2 扫描的教训）：v2 每请求新建 httpx.Client（构建连接池/SSL 上下文
-  ~100-150ms 纯 Python CPU）在 64 线程下被 GIL 串行化，客户端自己成了瓶颈——
-  v2 实测：客户端墙钟钉死 ~10s/档与并发无关、服务端延迟全程平坦（search 服务端
-  p50 L1 339ms → L64 507ms，几乎零退化），8 秒级的"端到端膨胀"量在客户端不在
-  服务端。v3 全程共享一个带连接池的 Client（keep-alive 连接复用），每请求开销
-  降到毫秒级，能打出真实并发。
-
-（并发长稳，ADR-020）v4 soak 扩展：
-- --duration 秒数（>0 进入 soak 模式）：单档位跑到墙钟截止，每 --window 秒打一行
-  窗口摘要（请求数 / p50 / p95 / 错误降级累计）——"多并发下稳定运行"的实证 =
-  长跑全程延迟平稳、错误为零、资源曲线无单调爬坡；短压测只验"能不能扛"，
-  soak 验"扛久了会不会漏"（内存泄漏 / 连接泄漏只有时间维度能暴露）；
-- --rps 目标速率（soak）：全局匀速发车（所有线程共享一张发车时刻表）——不限速的
-  32 线程突发 ~50 req/s 会同时顶穿应用限流窗口与供应商配额，量出来的"错误"是
-  配置不是容量（自检实录：60 秒 3005 发 → 2005 个 429 + 159 个 503）；
-  soak 的本意是让基建在稳态速率下长时间运行，速率应低于限流窗口与供应商顶；
-- 错误定性（自检实录教训二）：结论行打印错误类型分布——429 = 限流配置没生效
-  或不够，503 = 供应商节流，其余看 docker logs——不再需要翻服务器日志判读；
-- --resource-sampling：后台采样 api 容器 RSS（进程实际内存占用）与 Redis 账面内存
-  （PG 连接数走 --pg-sampling，两者互补），收尾打首尾/峰值与泄漏判读；
-- soak 默认 search 模式（纯基建，无 LLM 费用）；ask soak 的 LLM（大语言模型）按次
-  计费、15 分钟量级费用可观，列触发器不默认跑；
-- 定数模式（不给 --duration）行为与 v3 完全一致——ADR-016 基线可复现。
-
-输出：每档并发的 p50 / p95 / max 延迟、错误率、降级数、吞吐 req/s；段级耗时
-p50/p95 汇总（读响应体 timings 字段，端到端数字落到"检索/精排/生成
-各占多少"；旧版服务无该字段时自动跳过，向后兼容）；PG 连接数基线与峰值；
-soak 模式另有窗口摘要序列与资源曲线判读。
+支持 /api/search（只测基础设施）和 /api/ask（真实 LLM）两种模式，按并发级别输出
+吞吐、延迟分位数和错误率。运行前需要调整限流配置，否则结果主要反映限流器。
 """
 import argparse
 import itertools

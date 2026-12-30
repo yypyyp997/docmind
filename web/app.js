@@ -1,5 +1,5 @@
 /* DocMind 演示前端：
-   POST /api/ask stream=true，fetch + ReadableStream 手解 SSE（服务器推送事件）帧——
+   POST /api/ask stream=true，fetch + ReadableStream 手解 SSE 帧——
    EventSource（浏览器原生 SSE 客户端）只支持 GET，而 ask 是 POST 体，故手动解析。
    帧格式（api/main.py::_sse）：data: {json}\n\n，事件 type = session/retrieved/delta/done/error。
    会话续接：session 帧回传 session_id，追问时带上（ADR-009 会话所有权）。 */
@@ -81,7 +81,7 @@ function handleEvent(evt, msgEl) {
     case "error":
       statusEl.textContent = "";
       answerEl.insertAdjacentHTML("beforeend",
-        `<span class="error">⚠ ${evt.message || evt.error || "服务异常"}</span>`);
+        `<span class="error">注意：${evt.message || evt.error || "服务异常"}</span>`);
       break;
   }
 }
@@ -166,7 +166,7 @@ async function ask() {
   } catch (err) {
     msgEl.querySelector(".status").textContent = "";
     msgEl.querySelector(".answer").insertAdjacentHTML("beforeend",
-      `<span class="error">⚠ ${esc(err.message)}</span>`);
+      `<span class="error">注意：${esc(err.message)}</span>`);
   } finally {
     busy = false; $("send").disabled = false;
     inputEl.focus();

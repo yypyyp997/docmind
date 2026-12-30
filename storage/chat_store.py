@@ -1,17 +1,7 @@
-"""会话历史存储：多轮对话消息的持久化与语义召回（PG + pgvector）。
+"""会话存储。
 
-设计（分层记忆）：
-- 持久化：全部对话消息进 PG（chat_messages 表，alembic 迁移）——
-  重启/跨天/审计/导出有据可查，不随进程消失
-- 分层装配（assemble_history）：
-  ① 短窗必进——最近几条原文无条件入提示词（保近因 + 支撑指代消解）
-  ② 语义召回——用本轮问题向量在本会话更早的消息里捞主题相关的旧消息
-  ③ 预算控制——按 CHAT_CONTEXT_BUDGET_CHARS 从新到旧装配，超了即停
-- 向量复用：user 消息的向量 = 知识库检索已算好的问题向量（零额外调用）；
-  assistant 消息入库时单独向量化（用户可能引用回答原文追问）
-- 会话隔离：召回范围严格限定 session_id 内——跨会话是隐私边界
-- 会话归属（ADR-009）：归属登记在 chat_sessions 表（owner = 调用方
-  身份），续会话先验归属再装配——session_id 本身不再是有凭即入的钥匙
+记录会话归属和对话消息，并按最近窗口、语义召回和字符预算装配历史。
+读写失败时返回空值或 False，不影响当前问答。
 """
 from config.settings import settings
 from storage.db import get_connection

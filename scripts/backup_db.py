@@ -1,27 +1,7 @@
-"""数据库备份（v2，ADR-011）：清单审计 + 备份即演练 + GFS 分代保留。
+"""数据库备份。
 
-企业备份思想在单机规模上的完整表达（四件套，缺一不可）：
-1. **可审计**：每份备份配 manifest（JSON sidecar）——SHA-256、源库、pg_dump/服务器
-   版本、表行数快照、耗时、验证状态。备份资产可查可追溯，不只是"有个文件"。
-2. **备份即演练**：落盘后自动恢复到临时验证库逐表对账（--no-verify 跳过）——验证
-   不过的备份按"不可用"处理（退出码 2）。没验证过的备份只是看起来存在。
-3. **分代保留（GFS 祖孙三代）**：日备 7 / 周备 4 / 月备 2，按日期分桶留每代最新——
-   覆盖"昨天误删但上周的还在"的经典场景；24 小时内的备份全部保留（热窗口）。
-4. **语料同刻打包**：默认打包 docs/kb——语料虽已入 git（208 文件，含 licenses 与
-   SOURCES.md），但 DB 快照必须和"产出这份 chunks 的语料版本"绑在同一份清单里，
-   恢复时一致性才说得清；manifest 记录语料 zip 指纹 + 语料当前 git commit 与
-   未提交文件数（>0 时 zip 才是该语料状态的权威副本）；--no-corpus 跳过。
-
-为什么走 docker exec：本机 venv 只有 psycopg（纯 Python 驱动，不带 pg_dump），pg_dump
-在 docmind-postgres-1 容器里；二进制流经 subprocess 管道直落文件——不能经 PowerShell
-的 > 重定向（文本编码破坏二进制流，PS 5.1 实测）。
-
-用法（仓库根，venv python）：
-    python scripts/backup_db.py                          # 备份 + 语料打包 + 自动演练 + 分代清理
-    python scripts/backup_db.py --list                   # 查看备份库存（清单摘要 + 新鲜度）
-    python scripts/backup_db.py --no-verify              # 只备份不演练（不推荐）
-    python scripts/backup_db.py --no-corpus              # 语料不打包（仅 DB）
-    python scripts/backup_db.py --corpus-dir D:\\corpus  # 语料目录自定义（默认 docs/kb）
+生成 pg_dump 文件、manifest 清单和语料压缩包，支持按日/周/月保留。
+默认在备份后恢复到临时库校验，--no-verify 可跳过。
 """
 import argparse
 import hashlib

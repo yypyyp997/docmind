@@ -4,7 +4,7 @@
 
 ## 背景
 
-应用层防线（批十四池借用超时 5s）管不住服务端：客户端断线后查询照跑、长事务挂住连接不还池（池 8 连接，一条挂死事务占 1/8 容量）、锁等待无限排队。同时四容器均无内存上限——任一容器内存失控被宿主 OOM（内存溢出）击杀时拖垮整机（PG OOM = 全栈陪葬）。观测面只有语句级（ADR-012），缺资源级（连接/事务/死元组/内存水位）的日常巡检。
+应用层防线（批十四池借用超时 5s）管不住服务端：客户端断线后查询照跑、长事务挂住连接不还池（池 8 连接，一条挂死事务占 1/8 容量）、锁等待无限排队。同时四容器均无内存上限——任一容器内存失控被宿主 OOM 击杀时拖垮整机（PG OOM = 全栈陪葬）。观测面只有语句级（ADR-012），缺资源级（连接/事务/死元组/内存水位）的日常巡检。
 
 ## 备选
 
@@ -15,7 +15,7 @@
 
 ## 决策（按卡）
 
-1. **服务端超时三件套**（compose（容器编排）启动参数装配，与批十六同法）：statement_timeout（单条语句超时）=30s（DB 相位基线 ~15ms 的 2000 倍余量）、idle_in_transaction_session_timeout（挂死事务回收）=60s、lock_timeout（锁等待超时）=5s。注意 pg_dump/pg_restore 同受约束——当前 32.5MB 数据量余量百倍以上；
+1. **服务端超时三件套**（compose 启动参数装配，与批十六同法）：statement_timeout（单条语句超时）=30s（DB 相位基线 ~15ms 的 2000 倍余量）、idle_in_transaction_session_timeout（挂死事务回收）=60s、lock_timeout（锁等待超时）=5s。注意 pg_dump/pg_restore 同受约束——当前 32.5MB 数据量余量百倍以上；
 2. **容器内存限额**：api 1g / PG 1g + shm（共享内存）256mb / Redis（内存键值数据库）512m / Caddy 128m——防线不是精调（数值 = 预期用量数倍封顶），OOM 只死自己不陪葬。Redis 的 maxmemory + 驱逐策略**故意不设**：所有键均带 TTL（存活时间），但驱逐可能误伤限流键（限流失效比内存涨满更危险），列为触发器；
 3. **scripts/db_health.py 资源巡检**：七段（防线武装状态 / 连接水位 / 长事务 / 死元组 / 表尺寸 / Redis 内存 / 容器水位）+ 五条红线，命中退出码 1——将来接告警直接用退出码；巡检能发现防线被拆（三超时任一为 0 即报警）；
 4. **与 ADR-012 分工**：slow_queries 管语句健康（谁慢、谁溢、谁吃 IO），db_health 管库与容器健康（资源视角）。
@@ -28,11 +28,11 @@
 
 ## 取舍
 
-限额数值保守（防线优先）vs 精调资源利用率——单机稳定性优先，soak（长时间稳定性压测，批二十四）数据进来再收紧；statement_timeout 30s 也约束备份/恢复工具（余量百倍，数据量增长两个数量级重估）。
+限额数值保守（防线优先）vs 精调资源利用率——单机稳定性优先，soak 数据进来再收紧；statement_timeout 30s 也约束备份/恢复工具（余量百倍，数据量增长两个数量级重估）。
 
 ## 验证记录（2026-12-27）
 
-SHOW 三值 30s / 1min / 5s；pg_sleep 1s 档机制实测 `ERROR: canceling statement due to statement timeout`（防线真开火）；docker stats 四容器限额生效（用量 15.5% / 8.4% / 1.5% / 11.6%）；db_health 七段全绿、退出码 0；pytest（软件测试框架）318 passed + 1 skipped 与基线持平（1 条 psycopg_pool（连接池库）GC（垃圾回收）警告为库级噪音，与本批无关，批二十四以 pytest.ini 精确过滤）。
+SHOW 三值 30s / 1min / 5s；pg_sleep 1s 档机制实测 `ERROR: canceling statement due to statement timeout`（防线真开火）；docker stats 四容器限额生效（用量 15.5% / 8.4% / 1.5% / 11.6%）；db_health 七段全绿、退出码 0；pytest318 passed + 1 skipped 与基线持平（1 条 psycopg_poolGC（垃圾回收）警告为库级噪音，与本批无关，批二十四以 pytest.ini 精确过滤）。
 
 ## 升级触发器
 

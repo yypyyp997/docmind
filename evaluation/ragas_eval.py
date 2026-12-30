@@ -1,40 +1,7 @@
-"""RAGAS 对照评估（ADR-013）：业界标准框架 × 自研尺子，同样本对照。
+"""RAGAS 对照评测。
 
-为什么值得对照（Phase 8 承诺）：自研 evaluation/faithfulness.py 是 RAGAS
-faithfulness（忠实度）的"简化实现"——整体判定，不逐断言拆解。两把尺子量同一批
-样本：(问题, 检索内容, 回答) 三元组完全相同、裁判模型相同（settings.QA_MODEL）、
-温度同锁 0——分数接近则自研简化版可信；系统性偏差则本身是结论（自研口径要修，
-或 RAGAS 判定在国内模型上有适配问题）。
-
-指标（两个；黄金集无参考答案文本，凡需要 reference 字段的指标如实不做）：
-- faithfulness（忠实度）：RAGAS 版逐断言拆解（先拆断言再逐条判定），
-  对照自研版整体判定（judge_faithfulness）。
-- answer_relevancy（答案相关度）：由答案反向生成问题 + 嵌入相似度（自研没有的
-  新维度；strictness=3，每样本反向生成 3 问取均值）。
-- context_precision / context_recall 不跑：实测二者必填字段都含 reference
-  （参考答案文本），黄金集只有相关文档标注没有答案文本；用 LLM 合成参考答案会
-  引入偏差——如实缺位，不做（ADR-013 记录）。
-
-对照公平性三要素：同一批三元组 / 同一裁判模型 / 同一温度。RAGAS 侧经 DashScope
-（阿里云百炼）OpenAI 兼容端点：qwen3.7 系必须带 enable_thinking=False 且
-max_tokens 给足——实测不给则思考吃掉输出预算，判定静默返回空（2026-12-21 冒烟）。
-
-链路：in-process ask()（与 agentic_eval 同源同口径，真实链路含查询理解与仲裁）
-→ 三元组 → 自研 judge 逐例 → RAGAS evaluate() 批量 → 对照表 + 分歧样本明细。
-
-口径：黄金集单轮 62 条（difficulty=coreference 的多轮 10 条跳过，与 golden_eval
-固定查询口径一致）。成本：每条 1 次生成 + 1 次自研 judge + RAGAS 判定若干次
-（全部 settings.QA_MODEL）+ 反向问题嵌入（text-embedding-v4）——先 --limit 3
-试跑再全量。
-
-依赖：ragas==0.4.4（可选依赖，2026-12-21 手动安装；本脚本用经典
-LangchainLLMWrapper 路线，ragas 1.0 将移除该路线——升级前先迁移本脚本）。
-存档 evaluation/results/ragas_<tag>_<ts>.jsonl（逐例轻量；分歧样本带全文归因证据）。
-
-用法（仓库根，venv python）：
-    python evaluation/ragas_eval.py --limit 3        # 试跑 3 条（几毛钱）
-    python evaluation/ragas_eval.py                  # 单轮 62 条全量
-    python evaluation/ragas_eval.py --tag baseline   # 存档标签
+在同一批（问题、上下文、回答）样本上用 RAGAS 的 faithfulness 和
+answer_relevancy 指标对照自研评测结果。需要 reference 的指标当前不做。
 """
 from __future__ import annotations
 

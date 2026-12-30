@@ -1,16 +1,7 @@
-"""忠实度评估（轻量版）：LLM-as-judge 判定回答是否被检索内容支持。
+"""回答忠实度评测。
 
-这是 RAGAS faithfulness 指标的简化实现（整体判定而非逐断言拆解）。
-配合 9.22 的反幻觉行为契约使用：契约保证"格式上的不编造"，
-faithfulness 量化"语义上的支持度"。
-judge 模型改为 settings.QA_MODEL（与生成同主力，可配置），调用走
-multimodal-generation 端点（现役 qwen 3.6/3.7/3.8 代唯一可达端点，文本端点报
-url error）并关闭思考（judge 是判定任务，思维链只烧 token）——
-qwen-turbo 下线事故后模型名一律走配置，不再写死。
-（gs-041 教训）：judge 把"知识库中没有相关内容"这类元陈述判成了编造
-断言——判定对象是内容断言，对上下文覆盖范围的说明不算编造，规则 4 显式豁免。
-judge 调用锁定 temperature=0（与仲裁链同款，判定可复现）——评估尺子
-不再带采样噪声（gs-048 探针：默认温度下同一输入判定会翻转，[True, False, False]）。
+用 LLM 判断回答中的事实是否有检索内容支持，返回 faithful 和 unsupported_claims。
+判定失败时 faithful 为 None。
 """
 import json
 import dashscope

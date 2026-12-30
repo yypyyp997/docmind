@@ -1,8 +1,7 @@
-"""Redis 缓存层：会话热缓存 + 计数器 + 限流 + 响应缓存失效锚点（Phase 5）。
+"""Redis 访问封装。
 
-降级原则（架构红线）：Redis 挂了/没配 REDIS_URL，所有函数静默降级
-（返回 None/False/0），绝不抛异常——Redis 是加速层不是必需依赖，
-它挂了系统必须照常工作（直查 PG）。
+提供缓存、计数、限流和知识库版本号。Redis 不可用时缓存和计数降级为空操作，
+限流放行，业务继续访问 PostgreSQL。
 """
 from config.settings import settings
 

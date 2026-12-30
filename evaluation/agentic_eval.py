@@ -1,29 +1,7 @@
-"""端到端评估 harness：真实链路 ask() + 忠实度 judge 的融合报告。
+"""端到端问答评测。
 
-回答的承诺：检索层有 golden_eval（固定查询、检索层口径），但「检索命中 +
-生成忠实度」两腿健康度此前没有尺子——本 harness 走真实链路：
-ask() 全图执行（起查询理解——浓缩/改写——在评估口径内；起两级
-grade 仲裁也在口径内）
-→ 检索命中：doc 级 recall / MRR（复用 golden_eval 指标纯函数，口径同源）
-→ 忠实度：judge_faithfulness（002 三态 judge；None = 评估失败，不污染判定）
-→ 两腿健康 = recall@3 == 1.0 且 faithful is True
-
-多轮用例（difficulty=coreference，golden_set.jsonl 可选 history 字段）：带 history
-跑真实链路，测「浓缩后检索」的端到端效果——before/after 对照的主看点。
-
-（可观测补齐，ADR-005）：逐例存档新增 rerank_scores（与 ranked_docs 对位）
-与 grade_basis（判定依据）——诊断时因存档没有分数被迫离线重跑 72 条精排；
-汇总新增 grade 决策分布，触发率/仲裁量的复盘不再靠手写脚本。
-
-（ADR-007）：逐例存档新增 heading_paths（与 ranked_docs 对位）与
-section_hit@3 / section_mrr（小节级双口径，标注来自 golden_set.section_hints）——
-「文档对了但小节错了」不再隐形；doc 级口径不变，历史可比。
-
-成本：每条 1 次生成 + 1 次 judge（主力 settings.QA_MODEL）+ coreference 10 条浓缩
-+ 弱检索补救与边缘带仲裁（REWRITE_MODEL 轻模型）；--no-judge 只测检索腿省一半；
---limit 试跑。存档 evaluation/results/agentic_<tag>_<ts>.jsonl（gitignore 目录），
-逐例带 search_query / rewrites / grade_basis / answer——改写前后的查询对比与判定
-依据是归因的核心证据。
+执行真实 ask() 链路，记录检索命中、grade 判定、回答和忠实度结果，
+用于比较不同版本的整体表现。
 """
 from __future__ import annotations
 

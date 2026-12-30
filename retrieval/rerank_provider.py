@@ -1,26 +1,7 @@
-"""精排供应商层（ADR-020）：统一接口 + 分别实现 + 工厂 + 降级链。
+"""精排实现选择与降级。
 
-三层结构（策略模式 + 简单工厂），把留在检索编排层的引擎分流收口到本层：
-- 统一接口 = RerankFn 函数契约（精排是无状态操作，函数签名即接口）：
-      reranker(query: str, docs: list[dict], top_n: int) -> list[dict]
-  输入召回切片列表，输出按相关性重排后的前 top_n 条（字段结构不变）。
-- 分别实现（各自模块不动，本层经统一契约引用）：
-    retrieval.reranker.rerank          api 实现——DashScope gte-rerank-v2
-    retrieval.local_reranker.rerank_local  local 实现——本地 cross-encoder
-- 工厂 = get_reranker(engine)：按引擎名返回统一契约的精排函数。
-  实现用「调用时 import」解析——测试 monkeypatch retrieval.reranker.rerank /
-  retrieval.local_reranker.rerank_local 依然生效（导入期保存引用会把 patch
-  前的旧函数焊死，实测教训见 test_circuit_breaker.py 同款注释）。未知引擎
-  fail-fast（配置错误立刻暴露，不静默落到默认）。
-
-业务层唯一入口 = rerank_with_fallback()：引擎选择 + auto 降级链 + rerank_degraded
-计数全部收口本层——searcher（检索编排层）一行调用，不再出现任何引擎判断。
-降级链语义与逐条一致：
-    api/local 引擎失败 → 计数 + 日志 → 返回召回序（检索不因精排挂而失败）
-    auto 引擎失败     → 本地兜底 → 兜底也失败 → 返回召回序
-                      （降级链每一跳都不阻断；计数只记主引擎失败——
-                       兜底失败已经是最后一跳，没有再降级的对象）
-新增供应商 = 实现一个同契约函数 + 注册一行（业务层零改动）。
+RERANK_ENGINE 支持 api、local、auto 三种取值。主引擎失败时记录计数并回退，
+最终可以返回原始召回顺序。
 """
 from typing import Callable
 

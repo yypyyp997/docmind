@@ -6,7 +6,7 @@
 3. chunks.extra 类型统一为 JSONB —— 基线用 sa.JSON 建成了 json，与声明的 JSONB 不一致
 
 全部用带 IF NOT EXISTS 守卫的裸 SQL：同一份迁移要在「缺列的全新库（CI）」
-和「已有列的存量库（本地）」上都安全——本次 CI（持续集成）连红事故的直接教训。
+和「已有列的存量库（本地）」上都安全——本次 CI 连红事故的直接教训。
 Revision ID: e7f1a2b3c4d5
 """
 from alembic import op

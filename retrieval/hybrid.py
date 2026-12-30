@@ -1,21 +1,7 @@
-"""混合召回：向量 + 全文两路召回 → RRF 融合 → 交 rerank 精排。
+"""混合召回。
 
-RRF（Reciprocal Rank Fusion，k=60）是业界默认融合公式（Elasticsearch hybrid
-同款）：score(d) = Σ 1/(k + rank_i(d))——只要排名不要分数，免归一化免调参。
-
-降级契约（对标"降级默认放行"）：全文通道异常或查询无有效 token 时退化为纯向量
-召回，绝不阻断检索；降级事实由调用方计数（storage.usage.incr_hybrid_degraded）。
-
-融合键 = chunk_id（数据库主键，稳定唯一）；融合结果附 vector_rank / fulltext_rank /
-fuse_sources 诊断字段，评估与排障可见哪一路贡献了结果。
-
-merge_contexts（重设计，ADR-005）：补救回路两轮结果的合并原语——的
-"跨轮精排分取优"被评估推翻（rerank_score 是查询条件量，跨查询比大小无效，
-gs-069 二轮 rank3 金块被一轮高分噪声挤出）；改为后轮优先：补救轮拥有槽位、
-原轮回填空位，不再做任何跨轮分数比较。
-
-段级耗时自报（ADR-014）：全文通道记 fulltext_ms（向量化与向量 SQL
-在 searcher.search 内部自报，召回整体墙钟 recall_ms 由调用方 searcher 记）。
+向量与全文结果按 RRF 融合，hybrid_recall() 返回候选和降级标记；
+merge_contexts() 合并补救前后的两轮结果，后轮优先。
 """
 from __future__ import annotations
 

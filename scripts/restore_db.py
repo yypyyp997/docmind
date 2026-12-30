@@ -1,23 +1,7 @@
-"""从备份恢复并自动对账（v2，ADR-011）——没经过恢复演练的备份等于没备份。
+"""从备份恢复数据库。
 
-v2 升级清单（企业恢复思想）：
-1. **先验清单再恢复**：有 manifest 时先比对 SHA-256（文件被改动/损坏在恢复前暴露），
-   无清单（旧格式备份）降级为 pg_restore -l 快检并如实提示。
-2. **恢复动作本身先保护现场**（protect-then-mutate）：--target 为源库本尊时，
-   自动先备份当前状态再恢复——没有安全网不拆房；--yes 仍是显式授权。
-   灾难场景例外（演练实战发现的缺口）：源库已不存在（如已被 DROP）
-   时现场无可保护、安全网备份必然失败——此时拒绝恢复只会把灾难锁死。判据：
-   容器内 psql 查 pg_database 查无此库即跳过现场保护，直接重建。
-3. **对账从"数行数"升级为"内容指纹"**：每表按首列（主键序）流式逐行 md5 聚合，
-   行数 + 指纹双对账——行数相同内容不同的脏恢复无处遁形。
-
-默认恢复到临时验证库（存在则清空重建），对账通过后自动删除（--keep-target 保留）；
-DROP/CREATE DATABASE 逐条 psql -c 执行（不能进事务块，批十三教训同源）。
-
-用法（仓库根，venv python）：
-    python scripts/restore_db.py backups/docmind_20261213_110321.dump
-    python scripts/restore_db.py backups/xxx.dump --keep-target       # 对账后保留验证库
-    python scripts/restore_db.py backups/xxx.dump --target docmind --yes   # 覆盖本尊（先自动备份现场）
+默认恢复到临时库并做行数和内容指纹对账；指定正式库时需要 --yes，
+覆盖前会先备份当前库。
 """
 import argparse
 import hashlib

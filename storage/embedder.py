@@ -1,41 +1,8 @@
-"""embedding 向量化供应商层（ADR-020）：统一接口 + 分别实现 + 工厂。
+"""文本向量化。
 
-三层结构（策略模式 + 简单工厂），入口契约不变（searcher / api / ingest_docs /
-评估 harness 全部调用点零改动）：
-- 统一接口 = EmbeddingProvider（抽象基类）：embed(texts) → 等长 1024 维向量列表，
-  失败抛 EmbeddingError——这就是嵌入通道的全部契约。
-- 分别实现：
-    DashScopeEmbedding  cloud 实现——DashScope text-embedding-v4（实现
-                        搬进类，批量/重试/校验语义逐条不变）
-    LocalEmbedding      local 实现——sentence-transformers 本地模型（默认
-                        BAAI/bge-large-zh-v1.5，1024 维与云通道对齐，
-                        vector(1024) 列两通道通用），输出归一化（bge 系检索
-                        用法标准姿势；余弦距离 <=> 对归一化不敏感，排序语义一致）
-- 工厂 = get_embedding_provider()：按 settings.EMBED_PROVIDER 返回实现实例
-  （进程内单例缓存——local 实例持有 GB 级模型权重，必须单例；cloud 无状态
-  同样缓存，口径统一）。业务层只 import embed_texts 门面，不知道供应商是谁；
-  新增供应商 = 加一个实现类 + 注册一行，业务层零改动。
-
-⚠️ 空间警告：两个实现的模型即使同为 1024 维，向量语义空间也互不可比——
-切 EMBED_PROVIDER 后必须全量重嵌入（scripts/ingest_docs.py --rebuild --yes）。
-库中每行 documents.embed_provider 记录向量来源，查询侧对账 fail-fast
-（document_store.embed_space_ok / searcher 开头），不静默混用。
-
-cloud 实现契约（原样）：
-- 批量规则：DashScope 单次请求最多 10 条文本，超过自动分批。
-- 失败契约：API 异常/状态码非 200/维度不符 → EmbeddingError（带原因）。
-- 可靠性：单批次「调用 + 校验」为重试单元——瞬时失败（超时/限流/5xx）
-  有限重试（指数退避），确定性失败（Key 缺失/维度不符）不重试；嵌入幂等
-  （同文本 → 同向量），重试安全。超时经 request_timeout 按次覆盖
-  （EMBED_TIMEOUT_SECONDS；已核 SDK 源码 base_api.py kwargs.pop("request_timeout")）。
-  测试替换约定：patch storage.embedder.dashscope 或模块级 _call_embedding，
-  实现运行时查找同名——与既有测试惯例一致。
-
-local 实现契约：
-- 依赖边界：lazy import——不装依赖的机器导入本模块不报错，调用到才报带安装
-  指引的错误（与 retrieval/local_reranker 同惯例）；模型进程内单例
-  （GB 级权重只加载一次），device 自动选 CUDA（5060 Ti）否则 CPU。
-- 维度校验同云实现：模型输出非 1024 维 = 确定性失败（配错模型立刻暴露）。
+embed_texts() 是统一入口，按 EMBED_PROVIDER 选择 DashScope 或本地
+sentence-transformers 实现。两套模型输出维度相同，但语义空间不同，
+切换后需要全量重建向量。
 """
 from abc import ABC, abstractmethod
 

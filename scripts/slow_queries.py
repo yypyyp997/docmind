@@ -1,27 +1,6 @@
-"""慢查询监控面（ADR-012）：pg_stat_statements 聚合账本 + 人话判读报告。
+"""慢查询报告。
 
-为什么两张观测面互补（账本 + 日志）：
-- log_min_duration_statement=500ms（compose 装配）是事件流：每次慢语句发生都留现场，
-  docker logs 里逐条排查用；
-- pg_stat_statements 是聚合账本：自清零以来所有语句的累计/平均耗时、调用次数、
-  缓存命中、临时文件溢出一表看清——回答"平时到底慢在哪、该治理谁"。
-
-三个榜交叉看（单一指标会骗人）：
-- 累计耗时榜：总盘子谁最大——优化它总收益最大；
-- 平均耗时榜：单次谁最慢——慢查询治理对象（ADR-010 触发线 2 的数据源）；
-- 调用频次榜：谁最热——缓存与限流决策的依据。
-
-行尾标注含义：慢=平均 ≥100ms（本系统 DB 相位基线 ~15ms，超数倍即值得看）；
-溢=用到临时文件（work_mem 不够，排序/散列落盘）；IO=缓存命中率 <99%。
-
-用法（仓库根，venv python）：
-    python scripts/slow_queries.py                 # 综合报告（总览 + 三榜 Top 5）
-    python scripts/slow_queries.py --top 10        # 每榜 Top 10
-    python scripts/slow_queries.py --min-ms 50     # 只看平均耗时 ≥50ms 的语句
-    python scripts/slow_queries.py --reset         # 清零统计（开始新测量窗口，如基准前）
-    python scripts/slow_queries.py --out           # 报告落盘 logs/slow_queries_<时间戳>.txt
-                                                   # （留档要趁窗口活着——
-                                                   #  pg_stat_statements 重启即清零）
+读取 pg_stat_statements，输出累计、平均和调用次数三个维度，结果可落盘。
 """
 import argparse
 import os

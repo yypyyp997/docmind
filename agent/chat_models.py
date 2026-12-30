@@ -1,28 +1,7 @@
-"""聊天模型供应商层（ADR-020）：统一接口 + 分别实现 + 工厂。
+"""聊天模型适配层。
 
-三层结构（策略模式 + 简单工厂）：
-- 统一接口 = LangChain 的 BaseChatModel（抽象基类）：invoke / bind / 流式回调
-  是接口契约的全部——graph 的 messages 流式模式只认这条 callback 链，
-  所以接口天然成立，不需要另造抽象类。
-- 分别实现：
-    _QwenChatModel   cloud 实现——直调 DashScope 多模态端点（形态）
-    _LocalChatModel  local 实现——直调 Ollama 的 OpenAI 兼容端点（SSE over HTTP）
-  两条实现共用同一套可靠性语义：同一熔断闸（get_chat_breaker）、同一瞬时故障
-  分类器（is_transient_failure）、同一重试口径（_generate 重试 / _stream 不重试）、
-  同一 usage 记账契约（挂消息的 usage_metadata，流式只挂收尾帧）——
-  通道换了，降级与观测语义不换。
-- 工厂 = make_llm()：按 settings.LLM_PROVIDER 返回 BaseChatModel 实例。
-  业务层（agent.graph 的节点与链）只 import make_llm，拿到的统一是
-  BaseChatModel——不知道也不需要知道背后是 DashScope 还是 Ollama；
-  新增供应商 = 加一个实现类 + 注册一行，业务层零改动。
-
-本地档单模型合并：LLM_LOCAL_MODEL 唯一，QA/REWRITE 的成本分层在 local 档
-合并（显存只驻留一个 LLM，本地 token 免费，分层只剩延迟分层）——传入的
-轻模型名被工厂忽略。
-
-测试替换约定：本层不 mock 的调用，测试 patch 全局 dashscope.MultiModalConversation.call
-（实现内部 import dashscope 拿的是同一模块对象，patch 生效）——与既有测试
-惯例一致，业务层测试不感知供应商存在。
+_QwenChatModel 调用 DashScope，_LocalChatModel 调用 Ollama 的 OpenAI 兼容接口。
+两者都实现 BaseChatModel，共用重试、熔断和 usage 记录逻辑，由 make_llm() 按配置选择。
 """
 import json
 
@@ -65,28 +44,11 @@ def _usage_metadata(usage) -> dict | None:
     }
 
 class _QwenChatModel(BaseChatModel):
-    """cloud 实现：qwen 的 LangChain ChatModel 封装，直调 dashscope（阻塞 + 流式）。
+    """DashScope 多模态聊天实现。
 
-    不引第三方集成包：依赖面最小。
-    （端点迁移）：现役 qwen 3.6/3.7/3.8 代全部只支持 multimodal-generation
-    端点（文本 Generation 端点报 InvalidParameter url error，探针实测），调用形态
-    随之切换；实例可按用途取不同模型：生成用主力（settings.QA_MODEL），查询理解用
-    轻模型（settings.REWRITE_MODEL）——成本分层，轻任务不烧主力模型的单价。
-
-    可靠性：非流式 _generate 做有限重试（瞬时故障指数退避）；
-    流式 _stream 不重试。注意重试只放在 _generate 方法内是刻意的：
-    SSE 形态下 BaseChatModel.invoke 会经 _should_stream 路由到 _stream，
-    天然绕开重试——JSON 形态才走 _generate，两种形态的重试语义就此分流。
-
-    熔断：两种形态都过闸——allow() 前置（开启期 CircuitOpenError
-    秒级拒绝）、瞬时失败按尝试计数、成功清零/闭合。计数口径与快败语义见
-    utils.circuit_breaker 模块契约；确定性失败不计数（供应商健康问题才计）。
-
-    用量：两种形态都把 dashscope usage 归一化后挂到消息的
-    usage_metadata 上（非流式挂 AIMessage，流式挂末帧 AIMessageChunk）。
-
-    采样：temperature 可选字段——判定类调用（仲裁）构造时锁 0，
-    经 _payload 透传端点；None = 不携带该参数，端点默认（生成类不动）。
+    _generate 对瞬时失败做有限重试，_stream 不重试。两种形态都经过熔断器，
+    usage 归一化后挂在消息上，流式只在收尾帧记录 usage。
+    temperature 为 None 时不传给端点。
     """
 
     model_name: str = ""             # 构造时必传；make_llm 统一解析 settings 默认
@@ -206,29 +168,10 @@ class _QwenChatModel(BaseChatModel):
             raise
 
 class _LocalChatModel(BaseChatModel):
-    """local 实现：Ollama 的 OpenAI 兼容端点直调（SSE over HTTP）。
+    """Ollama OpenAI 兼容接口实现。
 
-    不引第三方集成包（langchain-openai 等）——依赖面最小，httpx 一个 HTTP
-    客户端就够。与云实现共用同一套可靠性语义（见模块 docstring）：
-    - 同一熔断闸 get_chat_breaker()：本地 Ollama 进程挂掉/超载同样快败
-      （allow() 前置秒级拒绝，瞬时失败按尝试计数）——通道换了，降级语义不换
-    - _generate 有限重试（连接拒绝/超时/5xx 指数退避）：is_transient_failure
-      的类型快速通道与消息标记扫描对 httpx 异常同样成立（"connecterror: …"
-      命中 connection、"readtimeout" 命中 timeout、"API 503: …" 命中 5xx）；
-      _stream 不重试（断流重发 = 客户端收到重复 token）
-    - usage 归一化挂消息（OpenAI 形态 prompt/completion_tokens → usage_metadata）；
-      流式只挂收尾帧（finish_reason 非空帧——LangChain 聚合 chunk 时逐帧相加，
-      中间帧挂账会把账本加成天价，与云实现同款教训）。本地 token 免费，记账只为
-      段级观测一致；不带 stream_options（include_usage），usage 尽力而为——
-      缺失不挂账、不崩。
-
-    与云实现的差异（都是端点形态差异，不是语义差异）：
-    - messages 数组带角色（OpenAI 形态），不做 _convert 单 user 合并
-      （单 user 是 dashscope 多模态端点的载荷约束）
-    - 不带 think/enable_thinking 参数——qwen3 系在 Ollama 默认开思考，
-      思考文本可能混进 content（<think>…</think> 包裹）。关闭属可选优化
-      （Ollama 原生 API think:false / 模型名带 -nothink 变体），先保守不动，
-      观察项与触发器见 ADR-020。
+    请求体使用标准 messages 数组，流式响应按 SSE 解析。重试、熔断和 usage 记录
+    语义与云端实现一致，流式同样只在收尾帧记录 usage。
     """
 
     model_name: str = ""             # Ollama 模型名（settings.LLM_LOCAL_MODEL，工厂统一注入）

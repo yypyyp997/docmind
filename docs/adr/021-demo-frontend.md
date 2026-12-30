@@ -4,11 +4,11 @@
 
 ## 背景
 
-项目验收面全程是 curl + JSON（数据交换格式）：26 个 ADR（架构决策记录）、328 测试、灾备演练、容量基线，面试官打开只能看到端点文档——30 秒内看不懂项目是什么。作品集短板不在技术纵深，在演示可见性。
+项目验收面全程是 curl + JSON（数据交换格式）：26 个 ADR、328 测试、灾备演练、容量基线，面试官打开只能看到端点文档——30 秒内看不懂项目是什么。作品集短板不在技术纵深，在演示可见性。
 
 ## 备选
 
-- a. **Streamlit**——Python 全栈开发快，但：独立进程 + 第二端口（部署面翻倍）；流式走自家桥接不是真 SSE（服务器推送事件）；X-API-Key 认证头要绕路；社区读出「数据 demo」而非「工程交付」；
+- a. **Streamlit**——Python 全栈开发快，但：独立进程 + 第二端口（部署面翻倍）；流式走自家桥接不是真 SSE；X-API-Key 认证头要绕路；社区读出「数据 demo」而非「工程交付」；
 - b. **React/Vue + 构建链**——组件框架 + npm（包管理器）+ 打包器对单页是过度设计，违背规模不越界；
 - c. **原生 HTML+CSS+JS 三文件，FastAPI StaticFiles 挂载（选定）**。
 
@@ -24,7 +24,7 @@
 
 ## 实施期新增修复（验收实测暴露）
 
-1. **反代转发头信任**（Dockerfile CMD）：StaticFiles 目录重定向（/app → /app/）的 Location 用 api 自认知协议拼接——Caddy 终结 TLS（传输层安全）后以 http 转发，uvicorn（服务器）默认不信任 `X-Forwarded-Proto`（转发协议头）→ 重定向丢 https 撞 TLS 端口。修复：`--proxy-headers --forwarded-allow-ips "*"`（compose 内网全可信，宿主入口 127.0.0.1 绑定 + Caddy 边界不变）。
+1. **反代转发头信任**（Dockerfile CMD）：StaticFiles 目录重定向（/app → /app/）的 Location 用 api 自认知协议拼接——Caddy 终结 TLS 后以 http 转发，uvicorn 默认不信任 `X-Forwarded-Proto` → 重定向丢 https 撞 TLS 端口。修复：`--proxy-headers --forwarded-allow-ips "*"`（compose 内网全可信，宿主入口 127.0.0.1 绑定 + Caddy 边界不变）。
 2. **多轮指代分层规则**（CONDENSE_SYSTEM_PROMPT）：查询浓缩节点解析「上面那点」指代时无规则约束——8B 模型指到更早轮次，检索上下文先错、生成被锚定放大。修复：分情形判定表——内容锚定指代（带名词/序号）按内容在整段历史精确匹配 > 笼统时序指代（无内容锚）指最近一轮 > 混合情形序号优先。首轮无历史时强指令兜底（绝不编造，说明新会话）。
 
 ## 取舍

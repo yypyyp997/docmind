@@ -1,13 +1,7 @@
-"""DocMind 结构化日志：setup_logging 统一配置，console/json 双格式 + request_id 全链路。
+"""结构化日志。
 
-设计：
-- get_logger(name)：业务模块统一入口（logger 名自动带 docmind. 前缀）
-- setup_logging()：根 logger 配置；控制台按 LOG_FORMAT（console 人类可读 / json 生产），
-  文件永远 JSONL（采集系统直接可解析，与控制台格式解耦）——任何 LOG_FORMAT 下都落盘
-- request_id 全链路：api 中间件把请求 ID 写进 contextvars，
-  RequestIdFilter 注入每条日志记录；JSON 行自带 request_id 字段，控制台行带 [rid]
-- JSON 格式：ts / level / logger / msg / request_id / 额外字段——Loki/ELK 直接可解析
-- 幂等：重复调用不重复挂 handler
+支持控制台和 JSON 两种格式，文件始终写入 JSONL。request_id 存在 contextvar 中，
+由 filter 注入每条日志。
 """
 import contextvars
 import json

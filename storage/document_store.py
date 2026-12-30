@@ -1,33 +1,7 @@
-"""文档存储：Chunk 入库 / 查询 / 删除（document_store）。
+"""文档与切片存储。
 
-事务保证（对应 v1 防线4 的 PG 升级版）：
-- save_document 把「文档登记 + 全部 Chunk 入库」放进同一个事务，
-  commit 一次生效——要么全入库，要么全回滚，不存在半截文档
-- 用 database-level 真事务实现 v1「工程原子」想要的效果
-
-并发语义：同文档并发提交不炸、不重、最后写入者胜。
-- 文档登记用单条 UPSERT（ON CONFLICT (doc_name) DO UPDATE）：并发事务
-  在文档行锁上排队，拿到的是前一个事务提交后的最新行；行锁持有到本事务
-  commit，「删旧 chunk + 插新 chunk」都在锁内完成——整个替换段被行锁
-  串行化，先提交者整段生效、后提交者整段覆盖
-- 旧实现「先 DELETE 文档再 INSERT」存在并发窗口：后到事务的 DELETE 只等
-  旧行锁，先到事务提交后的新行不在其删除范围内 → INSERT 撞 UNIQUE 抛
-  UniqueViolation（并发首插/交错提交都会触发）；UPSERT 天然免疫
-
-响应缓存失效：入库/删除提交成功后递增知识库版本
-（cache.bump_kb_version）——响应缓存键携带版本号，版本一变旧条目失联。
-哈希相同跳过（增量同步）不改内容，不递增版本。bump 失败静默：
-Redis 故障期间缓存读写一起降级，不存在"没失效但还在服务"的窗口。
-
-全文检索向量：入库时用应用层 jieba 分词写 tsv 列
-（to_tsvector('simple', 分词拼接文本)，GIN 索引见 db.init_tables）。
-已知运维约束：历史文档的 tsv 为空（增量哈希跳过不回填）——schema 变更后
-必须跑一次全量重建（scripts/ingest_docs.py --rebuild --yes，唯一入库通道）。
-
-向量空间戳（ADR-020）：documents.embed_provider 记录该文档
-向量产自哪个嵌入通道（cloud/local，init_tables 的 ALTER 带默认回填存量行）。
-入库时随 UPSERT 写入当前配置；查询侧经 embed_space_ok 对账——不一致 fail-fast
-（云/本地模型即使同为 1024 维，语义空间也互不可比，混用 = 检索静默垃圾结果）。
+save_document() 在同一个事务里更新文档记录并替换切片，提交后递增知识库版本。
+embed_space_ok() 检查库内向量来源是否与当前嵌入配置一致。
 """
 import json
 from storage.embedder import embed_texts

@@ -1,31 +1,7 @@
-"""段级耗时采集（ADR-014）：一次请求里 检索/精排/生成/向量化 各花多少毫秒。
+"""分段耗时采集。
 
-为什么要有这一层：给出端到端分位数（bench_load 的 p50/p95），六
-给出 SQL 层账本（pg_stat_statements），中间的进程内分段是黑盒——"一次 ask
-请求 1.1 秒，检索/精排/生成各占多少"答不上来。本模块补中间层，三层证据链对齐：
-    bench_load（端到端） ↔ timings（进程内段级） ↔ slow_queries（SQL 层）
-
-两条通道，各管一段：
-- 状态通道（图内节点）：agent.graph 的 _timed_node 包装器把每个节点的墙钟时间
-  写进 state["timings"]（累积合并）——与 usage 记账同构（节点回传 + 先读后并，
-  LangGraph 回传是整体覆盖不是增量）。
-- contextvar 通道（检索子段）：retrieval 层内部（向量化/向量召回/全文召回/
-  精排）由本模块的 segment() 自报，谁捕获谁受益——searcher 的函数签名不变，
-  评估 harness 与直连调用方零影响（没人捕获时 segment() 是无副作用的空转）。
-
-契约（响应体 / SSE done 事件 / 日志 extra 的 timings 字段）：
-- 键名固定：embed_ms（查询向量化）/ vector_ms（向量召回 SQL）/ fulltext_ms
-  （全文召回）/ recall_ms（召回整体）/ rerank_ms（精排）/ condense_ms（查询
-  浓缩节点）/ retrieve_ms（检索节点）/ grade_ms（质量判定节点）/ rewrite_ms
-  （补救改写节点）/ generate_ms（生成节点）/ build_ms（引用组装节点）
-- 执行过的节点键恒在；未执行的键缺席 = 未执行（不是 0）——如实呈现，不造数据
-  （单轮不触发补救时 rewrite_ms 缺席；浓缩被 kill switch 关闭时……节点仍执行，
-  condense_ms ≈ 0 照记）
-- 单位毫秒、保留 1 位小数；补救回环下同名键累积（retrieve_ms = 两轮之和）
-- 段与段是并列记录不是互斥拆分：recall_ms 是召回整体墙钟，其内的 vector_ms /
-  fulltext_ms 同时出现——retrieve_ms ⊇ recall_ms + rerank_ms，不是相加关系
-- 不设 kill switch：纯观测、零行为变更、开销亚毫秒级（perf_counter 两次 +
-  字典写入）；开关是给"改变行为"的代码准备的，观测字段不需要
+图节点通过 state["timings"] 累加耗时，检索子段通过 contextvar 上报。
+没有采集器时 segment() 为空操作，未执行的分段不会出现在结果里。
 """
 import time
 from contextvars import ContextVar

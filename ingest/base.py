@@ -1,8 +1,7 @@
-"""解析层协议与统一数据结构（ingest 层的地基）。
-设计契约：
-- 所有解析器（pdf/docx/md/未来多模态）实现 Parser 协议，输出统一的 Block 列表
-- 下游（chunking/storage）只认识 Block，不知道原始格式是什么——加新格式零改动
-- 解析失败统一抛 ParsingError，由调用方决定怎么处理（协议本身不吞异常）
+"""解析器接口与统一数据结构。
+
+所有格式的解析器都实现 Parser.parse()，返回按阅读顺序排列的 Block 列表，
+解析失败统一抛出 ParsingError。
 """
 from dataclasses import dataclass, field
 from pathlib import Path
