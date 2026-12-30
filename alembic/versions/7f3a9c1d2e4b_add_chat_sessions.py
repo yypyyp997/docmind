@@ -1,4 +1,4 @@
-"""add chat_sessions table for session ownership (batch 12 session ACL, ADR-009)
+"""add chat_sessions table for session ownership
 
 Revision ID: 7f3a9c1d2e4b
 Revises: b7e2c9d4a1f5

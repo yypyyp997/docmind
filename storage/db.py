@@ -112,75 +112,18 @@ def get_connection():
             conn.close()
 
 def init_tables():
-    """建表（幂等）。表结构：
-    documents: 文档级元数据，一个文档对应一次 ingest
-    chunks:    入库的文本块，通过外键挂在文档下，文档删除时级联删除；
-               tsv = 全文检索向量（应用层 jieba 分词写入，GIN 索引）
-    chat_sessions: 会话归属（ADR-009：session_id → owner，续会话越权校验）
-    chat_messages: 多轮对话消息 + 向量（分层记忆的持久化载体）
-
-    ⚠️ 本函数是全量 schema 的唯一建表入口：CI 与本地新库都只走这里。
-    alembic/versions 只服务已有库的增量迁移，补充新表/新列时必须同步两处，
-    否则 CI（init_tables）和本地（既有库）会出现表集合不一致。
     """
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            # 销项：新库自动启用 pgvector（幂等；此前新库要手动执行）
-            cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            conn.commit()
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS documents (
-                     id SERIAL             PRIMARY KEY,
-                     doc_name TEXT         UNIQUE NOT NULL,
-                     total_chunks          INT NOT NULL DEFAULT 0,
-                     content_hash          TEXT,
-                     ingested_at           TIMESTAMP DEFAULT NOW()
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS chunks (
-                    id           SERIAL PRIMARY KEY,
-                    doc_id       INT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-                    chunk_index  INT NOT NULL,
-                    heading_path TEXT NOT NULL DEFAULT '',
-                    content      TEXT NOT NULL,
-                    page         INT,
-                    extra        JSONB DEFAULT '{}',
-                    embedding    vector(1024)
-                )
-            """)
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id)")
-            cur.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS content_hash TEXT")
-            cur.execute("ALTER TABLE chunks ADD COLUMN IF NOT EXISTS embedding vector(1024)")
-            cur.execute("ALTER TABLE chunks ADD COLUMN IF NOT EXISTS tsv tsvector")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING GIN (tsv)")
-            # （ADR-020）向量空间戳：documents 行记嵌入来源（cloud/local）。
-            # 嵌入模型决定向量语义空间——云 text-embedding-v4 与本地 bge 即使同为
-            # 1024 维，空间也互不可比，混用 = 检索静默垃圾结果。ALTER 带 DEFAULT
-            # 会把存量行回填 'cloud'（当前库里全是 text-embedding-v4 的向量，正确）。
-            # 查询侧校验见 document_store.embed_space_ok / searcher 开头对账。
-            cur.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS "
-                        "embed_provider TEXT NOT NULL DEFAULT 'cloud'")
-            # 会话归属 + 多轮消息：此前只存在于 alembic 迁移，CI 改用
-            # init_tables 建库后缺这两张表 → chat_store 全线失败（本地旧库有
-            # 迁移留下的表，所以本地一直绿）。并入唯一建表入口，幂等补齐。
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS chat_sessions (
-                    session_id TEXT PRIMARY KEY,
-                    owner      TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT NOW()
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS chat_messages (
-                    id         SERIAL PRIMARY KEY,
-                    session_id TEXT NOT NULL,
-                    role       TEXT NOT NULL,
-                    content    TEXT NOT NULL,
-                    embedding  vector(1024),
-                    created_at TIMESTAMP DEFAULT NOW()
-                )
-            """)
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_chat_messages_session "
-                        "ON chat_messages(session_id, created_at)")
-        conn.commit()
+    本函数曾直接维护全量建表语句，与 alembic 迁移链
+    双轨并行，两边各自漂移导致 CI 新库缺列连红。2026-12 收敛为单一迁移路径：
+    任何 schema（表结构）变更只能通过新增 alembic 迁移文件发生，
+    本函数保留壳形态是为了 ingest/smoke 等既有调用点零改动地走同一条路。
+    """
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg = Config(str(repo_root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(repo_root / "alembic"))
+    command.upgrade(cfg, "head")
